@@ -1,22 +1,76 @@
 import { Router } from 'express';
 import mongoose from 'mongoose';
 import { CallLog } from './callLog.model';
+import { Room } from '../rooms/room.model';
 import { requireAuth } from '../../shared/middleware/auth';
 import { createNotification } from '../notifications/notifications.service';
 
 const router = Router();
 router.use(requireAuth);
 
+const DEFAULT_STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+export function buildIceServers() {
+  if (process.env.ICE_SERVERS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.ICE_SERVERS_JSON);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    } catch (err: any) {
+      console.warn('[calls] invalid ICE_SERVERS_JSON:', err.message);
+    }
+  }
+
+  const servers: any[] = [...DEFAULT_STUN_SERVERS];
+  if (process.env.TURN_URLS) {
+    const urls = process.env.TURN_URLS.split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (urls.length > 0) {
+      const turnEntry: any = { urls };
+      if (process.env.TURN_USERNAME) turnEntry.username = process.env.TURN_USERNAME;
+      if (process.env.TURN_CREDENTIAL) turnEntry.credential = process.env.TURN_CREDENTIAL;
+      servers.push(turnEntry);
+    }
+  }
+
+  return servers;
+}
+
+/**
+ * GET /api/calls/ice-servers
+ * Return STUN/TURN ICE server configuration for WebRTC peer connections.
+ */
+router.get('/ice-servers', (_req, res) => {
+  res.json({
+    iceServers: buildIceServers(),
+    iceCandidatePoolSize: 10,
+  });
+});
+
 /**
  * GET /api/calls/history
- * Fetch call logs for current user (caller or receiver).
+ * Fetch call logs for current user (caller, receiver, or member of group room call).
  */
 router.get('/history', async (req, res) => {
   try {
     const userId = req.user.id;
     const userObjId = mongoose.Types.ObjectId.isValid(userId) ? new mongoose.Types.ObjectId(userId) : userId;
+    const memberRooms = await Room.find({ 'members.user': userId }).select('_id').lean();
+    const memberRoomIds = memberRooms.map((r: any) => r._id);
+
     const logs = await CallLog.find({
-      $or: [{ caller: userId }, { receiver: userId }],
+      $or: [
+        { caller: userId },
+        { receiver: userId },
+        ...(memberRoomIds.length > 0 ? [{ room: { $in: memberRoomIds }, receiver: null }] : []),
+      ],
       deletedFor: { $nin: [userObjId, userId] },
     })
       .sort({ createdAt: -1 })
@@ -215,8 +269,16 @@ router.delete('/history', async (req, res) => {
   try {
     const userId = req.user.id;
     const userObjId = mongoose.Types.ObjectId.isValid(userId) ? new mongoose.Types.ObjectId(userId) : userId;
+    const memberRooms = await Room.find({ 'members.user': userId }).select('_id').lean();
+    const memberRoomIds = memberRooms.map((r: any) => r._id);
     await CallLog.updateMany(
-      { $or: [{ caller: userId }, { receiver: userId }] },
+      {
+        $or: [
+          { caller: userId },
+          { receiver: userId },
+          ...(memberRoomIds.length > 0 ? [{ room: { $in: memberRoomIds }, receiver: null }] : []),
+        ],
+      },
       { $addToSet: { deletedFor: userObjId } }
     );
     res.json({ ok: true });
@@ -238,9 +300,16 @@ router.delete('/history/:logId', async (req, res) => {
       return res.status(400).json({ error: 'Invalid log ID' });
     }
 
+    const memberRooms = await Room.find({ 'members.user': userId }).select('_id').lean();
+    const memberRoomIds = memberRooms.map((r: any) => r._id);
+
     const log = await CallLog.findOne({
       _id: logId,
-      $or: [{ caller: userId }, { receiver: userId }],
+      $or: [
+        { caller: userId },
+        { receiver: userId },
+        ...(memberRoomIds.length > 0 ? [{ room: { $in: memberRoomIds }, receiver: null }] : []),
+      ],
     });
 
     if (!log) {

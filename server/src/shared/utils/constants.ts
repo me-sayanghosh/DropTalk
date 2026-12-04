@@ -15,11 +15,18 @@ export const CORS_ORIGINS = (
 ) => {
   if (!origin) return callback(null, true);
 
-  const configured = process.env.CORS_ORIGIN
-    ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim())
-    : ['http://localhost:5173', 'http://localhost:5174', 'http://localhost:5175', 'http://localhost:3000'];
+  const configured = [
+    ...(process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',') : []),
+    ...(process.env.CLIENT_ORIGIN ? process.env.CLIENT_ORIGIN.split(',') : []),
+  ]
+    .map((s) => s.trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  if (configured.length === 0) {
+    configured.push('http://localhost:5173', 'http://localhost:5174', 'http://localhost:5175', 'http://localhost:3000');
+  }
 
-  if (configured.includes(origin)) return callback(null, true);
+  const cleanOrigin = origin.trim().replace(/\/$/, '');
+  if (configured.includes(cleanOrigin)) return callback(null, true);
 
   // Allow all localhost, 127.0.0.1, and local private network origins on any port (HTTP or HTTPS)
   if (/^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(origin)) {

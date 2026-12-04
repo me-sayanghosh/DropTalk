@@ -44,6 +44,7 @@ callLogSchema.methods.toClient = function (currentUserId) {
     id: this._id.toString(),
     callerId: this.caller?._id ? this.caller._id.toString() : this.caller?.toString?.() || null,
     receiverId: this.receiver?._id ? this.receiver._id.toString() : this.receiver ? this.receiver.toString() : null,
+    roomId: this.room?._id ? this.room._id.toString() : this.room ? this.room.toString() : null,
     partner: partnerData,
     type: this.type,
     status: this.status,
