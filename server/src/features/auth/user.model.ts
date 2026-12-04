@@ -71,9 +71,12 @@ userSchema.methods.toClient = function () {
       profilePhoto: this.privacySettings?.profilePhoto || 'everyone',
       about: this.privacySettings?.about || 'everyone',
       disappearingTimer: this.privacySettings?.disappearingTimer || 'off',
-      blockedUsers: (this.privacySettings?.blockedUsers || []).map((u: any) =>
-        u?._id ? u._id.toString() : (u?.toString ? u.toString() : String(u))
-      ),
+      blockedUsers: (this.privacySettings?.blockedUsers || []).map((u: unknown) => {
+        if (u && typeof u === 'object' && '_id' in u) {
+          return String((u as { _id: unknown })._id);
+        }
+        return String(u);
+      }),
     },
     customStatus: this.customStatus || { emoji: '', text: '' },
     createdAt: this.createdAt,

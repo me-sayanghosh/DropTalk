@@ -1,7 +1,7 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
+import jwt, { type JwtPayload, type SignOptions } from 'jsonwebtoken';
 import { v4 as uuidv4 } from 'uuid';
 import { OAuth2Client } from 'google-auth-library';
 import { User } from './user.model';
@@ -9,7 +9,7 @@ import { Otp } from './otp.model';
 import { requireAuth } from '../../shared/middleware/auth';
 import { sendOtpEmail } from '../../shared/utils/mailer';
 import { TOKEN_EXPIRY, USERNAME_REGEX, USERNAME_MIN_LENGTH, USERNAME_MAX_LENGTH, JWT_SECRET } from '../../shared/utils/constants';
-import { parseExpiry, escapeRegex, generateAutoUsername } from '../../shared/utils/helpers';
+import { parseExpiry, escapeRegex, generateAutoUsername, getErrorMessage } from '../../shared/utils/helpers';
 import redis from '../../shared/config/redis';
 import { getPresence } from '../presence/presence.service';
 import { getIO } from '../../shared/socket/index';
@@ -17,9 +17,22 @@ import { getIO } from '../../shared/socket/index';
 const router = Router();
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID || '');
 
-function signAccessToken(user: any) {
+interface SessionUser {
+  _id: mongoose.Types.ObjectId;
+  username: string;
+  toClient?: () => Record<string, unknown>;
+}
+
+interface BlockedUserRef {
+  _id: mongoose.Types.ObjectId | string;
+  username?: string;
+  name?: string;
+  profileImage?: string;
+}
+
+function signAccessToken(user: { _id: mongoose.Types.ObjectId; username: string }) {
   return jwt.sign({ sub: user._id.toString(), username: user.username }, JWT_SECRET, {
-    expiresIn: TOKEN_EXPIRY.access as any,
+    expiresIn: TOKEN_EXPIRY.access as SignOptions['expiresIn'],
   });
 }
 
@@ -31,7 +44,11 @@ function getRefreshExpiry() {
   return new Date(Date.now() + parseExpiry(TOKEN_EXPIRY.refresh));
 }
 
-async function storeRefreshToken(userId, token, family = null) {
+async function storeRefreshToken(
+  userId: mongoose.Types.ObjectId | string,
+  token: string,
+  family: string | null = null,
+) {
   const expiresAt = getRefreshExpiry();
   await User.findByIdAndUpdate(userId, {
     $push: {
@@ -42,25 +59,96 @@ async function storeRefreshToken(userId, token, family = null) {
   return expiresAt;
 }
 
-async function removeRefreshToken(userId, token) {
+async function removeRefreshToken(userId: mongoose.Types.ObjectId | string, token: string) {
   await User.findByIdAndUpdate(userId, {
     $pull: { refreshTokens: { token } },
   });
 }
 
-async function revokeAllRefreshTokens(userId) {
+async function revokeAllRefreshTokens(userId: mongoose.Types.ObjectId | string) {
   await User.findByIdAndUpdate(userId, {
     $set: { refreshTokens: [] },
   });
 }
 
-async function cleanExpiredTokens(userId) {
+async function cleanExpiredTokens(userId: mongoose.Types.ObjectId | string) {
   await User.findByIdAndUpdate(userId, {
     $pull: { refreshTokens: { expiresAt: { $lt: new Date() } } },
   });
 }
 
-// Send Email OTP
+async function issueAuthSession(user: SessionUser) {
+  await cleanExpiredTokens(user._id);
+  const accessToken = signAccessToken(user);
+  const refreshToken = signRefreshToken();
+  await storeRefreshToken(user._id, refreshToken, uuidv4());
+  return { accessToken, refreshToken, user: user.toClient?.() };
+}
+
+async function upsertGoogleUser(params: {
+  googleId?: string;
+  email: string;
+  name?: string;
+  picture?: string;
+}) {
+  const cleanEmail = params.email.trim().toLowerCase();
+  const query = params.googleId
+    ? { $or: [{ googleId: params.googleId }, { email: cleanEmail }] }
+    : { email: cleanEmail };
+
+  const existing = await User.findOne(query);
+  if (existing) {
+    if (params.googleId && !existing.googleId) existing.googleId = params.googleId;
+    if (!existing.profileImage && params.picture) existing.profileImage = params.picture;
+    if (params.name && !existing.name) existing.name = params.name;
+    await existing.save();
+    return existing;
+  }
+
+  return User.create({
+    googleId: params.googleId || undefined,
+    email: cleanEmail,
+    name: params.name || '',
+    profileImage: params.picture || '',
+    username: generateAutoUsername(),
+    needsUsername: true,
+  });
+}
+
+function validateUsernameFormat(clean: string): string | null {
+  if (clean.length < USERNAME_MIN_LENGTH || clean.length > USERNAME_MAX_LENGTH) {
+    return `username must be ${USERNAME_MIN_LENGTH}-${USERNAME_MAX_LENGTH} characters`;
+  }
+  if (!USERNAME_REGEX.test(clean)) {
+    return 'username can only contain letters, numbers, underscores, and hyphens';
+  }
+  return null;
+}
+
+async function isUsernameTaken(clean: string, excludeUserId: string): Promise<boolean> {
+  const usernameRegex = new RegExp(`^${escapeRegex(clean)}$`, 'i');
+  const exists = await User.exists({ username: usernameRegex, _id: { $ne: excludeUserId } });
+  return Boolean(exists);
+}
+
+function formatBlockedUsers(list: unknown[] = []) {
+  return list.map((entry) => {
+    const u = entry as BlockedUserRef;
+    return {
+      id: u._id.toString(),
+      username: u.username || '',
+      name: u.name || '',
+      profileImage: u.profileImage || '',
+    };
+  });
+}
+
+function sendRouteError(res: Response, tag: string, err: unknown, fallback: string, status = 500) {
+  const message = getErrorMessage(err, fallback);
+  console.error(`[auth] ${tag} error:`, message);
+  return res.status(status).json({ error: message });
+}
+
 router.post('/send-otp', async (req, res) => {
   try {
     const { email } = req.body || {};
@@ -74,33 +162,28 @@ router.post('/send-otp', async (req, res) => {
       return res.status(400).json({ error: 'Invalid email address format' });
     }
 
-    // Generate 6-digit OTP code
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
     const otpHash = await bcrypt.hash(otp, 10);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
-    // Delete any existing OTP for this email and save new OTP
     await Otp.deleteMany({ email: cleanEmail });
     await Otp.create({ email: cleanEmail, otpHash, expiresAt });
 
-    // Dispatch email using Nodemailer
     try {
       await sendOtpEmail(cleanEmail, otp);
     } catch (mailErr) {
-      console.error('[Mailer Warning]', mailErr.message);
+      console.error('[Mailer Warning]', getErrorMessage(mailErr));
     }
 
     return res.json({
       ok: true,
       message: `Verification code sent to ${cleanEmail}`,
     });
-  } catch (err: any) {
-    console.error('[auth] send-otp error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to send OTP' });
+  } catch (err) {
+    return sendRouteError(res, 'send-otp', err, 'Failed to send OTP');
   }
 });
 
-// Verify Email OTP and Sign In / Register
 router.post('/verify-otp', async (req, res) => {
   try {
     const { email, otp } = req.body || {};
@@ -126,31 +209,20 @@ router.post('/verify-otp', async (req, res) => {
       return res.status(400).json({ error: 'Incorrect verification code. Please check and try again.' });
     }
 
-    // Consume OTP once verified
     await Otp.deleteMany({ email: cleanEmail });
 
-    // Find existing user or create a new one
     let user = await User.findOne({ email: cleanEmail });
     if (!user) {
-      const autoUsername = generateAutoUsername();
       user = await User.create({
         email: cleanEmail,
-        username: autoUsername,
+        username: generateAutoUsername(),
         needsUsername: true,
       });
     }
 
-    await cleanExpiredTokens(user._id);
-
-    const accessToken = signAccessToken(user);
-    const refreshToken = signRefreshToken();
-    const family = uuidv4();
-    await storeRefreshToken(user._id, refreshToken, family);
-
-    return res.json({ accessToken, refreshToken, user: user.toClient() });
-  } catch (err: any) {
-    console.error('[auth] verify-otp error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to verify OTP' });
+    return res.json(await issueAuthSession(user));
+  } catch (err) {
+    return sendRouteError(res, 'verify-otp', err, 'Failed to verify OTP');
   }
 });
 
@@ -160,7 +232,7 @@ router.post('/google', async (req, res) => {
     const token = credential || idToken;
     if (!token) return res.status(400).json({ error: 'Google token required' });
 
-    let payload;
+    let payload: JwtPayload | undefined;
     if (process.env.GOOGLE_CLIENT_ID) {
       const ticket = await googleClient.verifyIdToken({
         idToken: token,
@@ -168,85 +240,39 @@ router.post('/google', async (req, res) => {
       });
       payload = ticket.getPayload();
     } else {
-      const decoded: any = jwt.decode(token);
-      if (!decoded || !decoded.email) throw new Error('Invalid Google Token');
+      const decoded = jwt.decode(token);
+      if (!decoded || typeof decoded === 'string' || !decoded.email) {
+        throw new Error('Invalid Google Token');
+      }
       payload = decoded;
     }
 
-    const { sub: googleId, email, name, picture } = payload;
+    const email = typeof payload?.email === 'string' ? payload.email : '';
     if (!email) return res.status(400).json({ error: 'Email missing from Google token' });
 
-    const cleanEmail = email.trim().toLowerCase();
-    let user = await User.findOne({ $or: [{ googleId }, { email: cleanEmail }] });
+    const user = await upsertGoogleUser({
+      googleId: typeof payload?.sub === 'string' ? payload.sub : undefined,
+      email,
+      name: typeof payload?.name === 'string' ? payload.name : undefined,
+      picture: typeof payload?.picture === 'string' ? payload.picture : undefined,
+    });
 
-    if (user) {
-      if (!user.googleId) user.googleId = googleId;
-      if (!user.profileImage && picture) user.profileImage = picture;
-      if (name && !user.name) user.name = name;
-      await user.save();
-    } else {
-      const autoUsername = generateAutoUsername();
-      user = await User.create({
-        googleId,
-        email: cleanEmail,
-        name: name || '',
-        profileImage: picture || '',
-        username: autoUsername,
-        needsUsername: true,
-      });
-    }
-
-    await cleanExpiredTokens(user._id);
-
-    const accessToken = signAccessToken(user);
-    const refreshToken = signRefreshToken();
-    const family = uuidv4();
-    await storeRefreshToken(user._id, refreshToken, family);
-
-    return res.json({ accessToken, refreshToken, user: user.toClient() });
+    return res.json(await issueAuthSession(user));
   } catch (err) {
-    console.error('[auth] google error:', err.message);
-    res.status(401).json({ error: 'Google authentication failed' });
+    console.error('[auth] google error:', getErrorMessage(err));
+    return res.status(401).json({ error: 'Google authentication failed' });
   }
 });
 
-// Direct Google Userinfo Sign In / Registration
 router.post('/google-direct', async (req, res) => {
   try {
     const { email, name, picture, googleId } = req.body || {};
     if (!email) return res.status(400).json({ error: 'Email is required from Google account' });
 
-    const cleanEmail = email.trim().toLowerCase();
-    let user = await User.findOne({ $or: [{ googleId }, { email: cleanEmail }] });
-
-    if (user) {
-      if (googleId && !user.googleId) user.googleId = googleId;
-      if (!user.profileImage && picture) user.profileImage = picture;
-      if (name && !user.name) user.name = name;
-      await user.save();
-    } else {
-      const autoUsername = generateAutoUsername();
-      user = await User.create({
-        googleId: googleId || undefined,
-        email: cleanEmail,
-        name: name || '',
-        profileImage: picture || '',
-        username: autoUsername,
-        needsUsername: true,
-      });
-    }
-
-    await cleanExpiredTokens(user._id);
-
-    const accessToken = signAccessToken(user);
-    const refreshToken = signRefreshToken();
-    const family = uuidv4();
-    await storeRefreshToken(user._id, refreshToken, family);
-
-    return res.json({ accessToken, refreshToken, user: user.toClient() });
-  } catch (err: any) {
-    console.error('[auth] google-direct error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Google sign-in internal server error' });
+    const user = await upsertGoogleUser({ googleId, email, name, picture });
+    return res.json(await issueAuthSession(user));
+  } catch (err) {
+    return sendRouteError(res, 'google-direct', err, 'Google sign-in internal server error');
   }
 });
 
@@ -255,8 +281,7 @@ router.post('/refresh', async (req, res) => {
     const { refreshToken } = req.body || {};
     if (!refreshToken) return res.status(400).json({ error: 'refreshToken required' });
 
-    let user = await User.findOne({ 'refreshTokens.token': refreshToken });
-
+    const user = await User.findOne({ 'refreshTokens.token': refreshToken });
     if (user) {
       const stored = user.refreshTokens.find((rt) => rt.token === refreshToken);
       if (!stored || new Date() > stored.expiresAt) {
@@ -281,9 +306,8 @@ router.post('/refresh', async (req, res) => {
     }
 
     return res.status(401).json({ error: 'invalid refresh token' });
-  } catch (err: any) {
-    console.error('[auth] refresh error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Token refresh failed' });
+  } catch (err) {
+    return sendRouteError(res, 'refresh', err, 'Token refresh failed');
   }
 });
 
@@ -294,9 +318,8 @@ router.post('/logout', requireAuth, async (req, res) => {
       await removeRefreshToken(req.user.id, refreshToken);
     }
     return res.json({ ok: true });
-  } catch (err: any) {
-    console.error('[auth] logout error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Logout failed' });
+  } catch (err) {
+    return sendRouteError(res, 'logout', err, 'Logout failed');
   }
 });
 
@@ -305,9 +328,8 @@ router.get('/me', requireAuth, async (req, res) => {
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ error: 'not found' });
     return res.json({ user: user.toClient() });
-  } catch (err: any) {
-    console.error('[auth] me error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to load user profile' });
+  } catch (err) {
+    return sendRouteError(res, 'me', err, 'Failed to load user profile');
   }
 });
 
@@ -315,35 +337,32 @@ router.get('/check-username/:username', requireAuth, async (req, res) => {
   try {
     const clean = String(req.params.username || '').trim();
     if (!clean) return res.status(400).json({ error: 'username required' });
-    if (clean.length < USERNAME_MIN_LENGTH || clean.length > USERNAME_MAX_LENGTH) return res.json({ available: false });
-    if (!USERNAME_REGEX.test(clean)) return res.json({ available: false });
+    if (validateUsernameFormat(clean)) return res.json({ available: false });
 
-    const usernameRegex = new RegExp(`^${escapeRegex(clean)}$`, 'i');
-    const exists = await User.findOne({ username: usernameRegex, _id: { $ne: req.user.id } });
-    return res.json({ available: !exists });
-  } catch (err: any) {
-    console.error('[auth] check-username error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to check username' });
+    const taken = await isUsernameTaken(clean, req.user.id);
+    return res.json({ available: !taken });
+  } catch (err) {
+    return sendRouteError(res, 'check-username', err, 'Failed to check username');
   }
 });
 
 router.put('/profile', requireAuth, async (req, res) => {
   try {
     const { name, username, profileImage } = req.body || {};
-    const update: Record<string, any> = {};
+    const update: Record<string, unknown> = {};
 
     if (name !== undefined) {
-      update.name = name.trim();
+      update.name = String(name).trim();
     }
 
     if (username !== undefined) {
-      const clean = username.trim();
-      if (clean.length < USERNAME_MIN_LENGTH || clean.length > USERNAME_MAX_LENGTH) return res.status(400).json({ error: `username must be ${USERNAME_MIN_LENGTH}-${USERNAME_MAX_LENGTH} characters` });
-      if (!USERNAME_REGEX.test(clean)) return res.status(400).json({ error: 'username can only contain letters, numbers, underscores, and hyphens' });
+      const clean = String(username).trim();
+      const formatError = validateUsernameFormat(clean);
+      if (formatError) return res.status(400).json({ error: formatError });
 
-      const usernameRegex = new RegExp(`^${escapeRegex(clean)}$`, 'i');
-      const exists = await User.findOne({ username: usernameRegex, _id: { $ne: req.user.id } });
-      if (exists) return res.status(409).json({ error: 'username already taken, try another one' });
+      if (await isUsernameTaken(clean, req.user.id)) {
+        return res.status(409).json({ error: 'username already taken, try another one' });
+      }
 
       update.username = clean;
       update.needsUsername = false;
@@ -357,24 +376,23 @@ router.put('/profile', requireAuth, async (req, res) => {
     if (!user) return res.status(404).json({ error: 'not found' });
 
     return res.json({ user: user.toClient() });
-  } catch (err: any) {
-    console.error('[auth] profile update error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to update profile' });
+  } catch (err) {
+    return sendRouteError(res, 'profile update', err, 'Failed to update profile');
   }
 });
 
 router.put('/username', requireAuth, async (req, res) => {
   try {
     const { username } = req.body || {};
-    if (!username || !username.trim()) return res.status(400).json({ error: 'username required' });
+    const clean = typeof username === 'string' ? username.trim() : '';
+    if (!clean) return res.status(400).json({ error: 'username required' });
 
-    const clean = username.trim();
-    if (clean.length < USERNAME_MIN_LENGTH || clean.length > USERNAME_MAX_LENGTH) return res.status(400).json({ error: `username must be ${USERNAME_MIN_LENGTH}-${USERNAME_MAX_LENGTH} characters` });
-    if (!USERNAME_REGEX.test(clean)) return res.status(400).json({ error: 'username can only contain letters, numbers, underscores, and hyphens' });
+    const formatError = validateUsernameFormat(clean);
+    if (formatError) return res.status(400).json({ error: formatError });
 
-    const usernameRegex = new RegExp(`^${escapeRegex(clean)}$`, 'i');
-    const exists = await User.findOne({ username: usernameRegex, _id: { $ne: req.user.id } });
-    if (exists) return res.status(409).json({ error: 'username already in use' });
+    if (await isUsernameTaken(clean, req.user.id)) {
+      return res.status(409).json({ error: 'username already in use' });
+    }
 
     const user = await User.findByIdAndUpdate(
       req.user.id,
@@ -384,16 +402,14 @@ router.put('/username', requireAuth, async (req, res) => {
     if (!user) return res.status(404).json({ error: 'not found' });
 
     return res.json({ user: user.toClient() });
-  } catch (err: any) {
-    console.error('[auth] username update error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to set username' });
+  } catch (err) {
+    return sendRouteError(res, 'username update', err, 'Failed to set username');
   }
 });
 
-// GET /api/auth/users/search?q=query - Discover & search users
 router.get('/users/search', requireAuth, async (req, res) => {
   try {
-    const q = (req.query.q as string)?.trim();
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!q) {
       return res.json({ users: [] });
     }
@@ -407,12 +423,15 @@ router.get('/users/search', requireAuth, async (req, res) => {
       .limit(20);
 
     const requesterId = req.user.id;
-    const sanitizedUsers = users.map((u: any) => {
+    const sanitizedUsers = users.map((u) => {
       const client = u.toClient();
       const blockedMe = (u.privacySettings?.blockedUsers || []).some(
-        (id: any) => id.toString() === requesterId
+        (id) => id.toString() === requesterId,
       );
-      const hideDP = !u.privacySettings?.showProfilePicture || u.privacySettings?.profilePhoto === 'nobody' || blockedMe;
+      const hideDP =
+        !u.privacySettings?.showProfilePicture ||
+        u.privacySettings?.profilePhoto === 'nobody' ||
+        blockedMe;
       const hideAbout = u.privacySettings?.about === 'nobody' || blockedMe;
 
       return {
@@ -422,16 +441,12 @@ router.get('/users/search', requireAuth, async (req, res) => {
       };
     });
 
-    return res.json({
-      users: sanitizedUsers,
-    });
-  } catch (err: any) {
-    console.error('[auth] user-search error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'User search failed' });
+    return res.json({ users: sanitizedUsers });
+  } catch (err) {
+    return sendRouteError(res, 'user-search', err, 'User search failed');
   }
 });
 
-// PUT /api/auth/custom-status - Update custom status emoji and text
 router.put('/custom-status', requireAuth, async (req, res) => {
   try {
     const { emoji = '', text = '' } = req.body || {};
@@ -444,7 +459,7 @@ router.put('/custom-status', requireAuth, async (req, res) => {
           text: String(text).trim().substring(0, 80),
         },
       },
-      { new: true }
+      { new: true },
     );
 
     if (!user) {
@@ -468,13 +483,11 @@ router.put('/custom-status', requireAuth, async (req, res) => {
     }
 
     return res.json({ ok: true, user: user.toClient() });
-  } catch (err: any) {
-    console.error('[auth] custom-status error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to update custom status' });
+  } catch (err) {
+    return sendRouteError(res, 'custom-status', err, 'Failed to update custom status');
   }
 });
 
-// PUT /api/auth/privacy-settings - Update privacy & visibility settings
 router.put('/privacy-settings', requireAuth, async (req, res) => {
   try {
     const {
@@ -488,7 +501,7 @@ router.put('/privacy-settings', requireAuth, async (req, res) => {
       disappearingTimer,
       blockedUsers,
     } = req.body || {};
-    const update: any = {};
+    const update: Record<string, unknown> = {};
 
     if (showOnlineStatus !== undefined) {
       update['privacySettings.showOnlineStatus'] = Boolean(showOnlineStatus);
@@ -515,8 +528,8 @@ router.put('/privacy-settings', requireAuth, async (req, res) => {
       update['privacySettings.disappearingTimer'] = disappearingTimer;
     }
     if (Array.isArray(blockedUsers)) {
-      update['privacySettings.blockedUsers'] = blockedUsers.filter((id: any) =>
-        mongoose.Types.ObjectId.isValid(id)
+      update['privacySettings.blockedUsers'] = blockedUsers.filter(
+        (id): id is string => typeof id === 'string' && mongoose.Types.ObjectId.isValid(id),
       );
     }
 
@@ -526,24 +539,22 @@ router.put('/privacy-settings', requireAuth, async (req, res) => {
     }
 
     return res.json({ ok: true, user: user.toClient() });
-  } catch (err: any) {
-    console.error('[auth] privacy-settings error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to update privacy settings' });
+  } catch (err) {
+    return sendRouteError(res, 'privacy-settings', err, 'Failed to update privacy settings');
   }
 });
 
-// POST /api/auth/block-user - Block a user by userId or username
 router.post('/block-user', requireAuth, async (req, res) => {
   try {
     const { targetUserId, targetUsername } = req.body || {};
-    let targetUser: any = null;
+    let targetUser: { _id: mongoose.Types.ObjectId; username: string } | null = null;
     if (targetUserId) {
       if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
         return res.status(400).json({ error: 'Invalid user ID' });
       }
       targetUser = await User.findById(targetUserId);
     } else if (targetUsername) {
-      targetUser = await User.findOne({ username: targetUsername.trim().replace(/^@/, '') });
+      targetUser = await User.findOne({ username: String(targetUsername).trim().replace(/^@/, '') });
     }
 
     if (!targetUser) {
@@ -557,32 +568,25 @@ router.post('/block-user', requireAuth, async (req, res) => {
     const updatedUser = await User.findByIdAndUpdate(
       req.user.id,
       { $addToSet: { 'privacySettings.blockedUsers': targetUser._id } },
-      { new: true }
+      { new: true },
     ).populate('privacySettings.blockedUsers', 'username name profileImage');
 
     return res.json({
       ok: true,
       message: `Blocked @${targetUser.username}`,
-      blockedUsers: (updatedUser?.privacySettings?.blockedUsers || []).map((u: any) => ({
-        id: u._id.toString(),
-        username: u.username,
-        name: u.name || '',
-        profileImage: u.profileImage || '',
-      })),
+      blockedUsers: formatBlockedUsers(updatedUser?.privacySettings?.blockedUsers),
     });
-  } catch (err: any) {
-    console.error('[auth] block-user error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to block user' });
+  } catch (err) {
+    return sendRouteError(res, 'block-user', err, 'Failed to block user');
   }
 });
 
-// POST /api/auth/unblock-user - Unblock a user by targetUserId or targetUsername
 router.post('/unblock-user', requireAuth, async (req, res) => {
   try {
     const { targetUserId, targetUsername } = req.body || {};
     let targetId = targetUserId;
     if (!targetId && targetUsername) {
-      const u = await User.findOne({ username: targetUsername.trim().replace(/^@/, '') });
+      const u = await User.findOne({ username: String(targetUsername).trim().replace(/^@/, '') });
       if (u) targetId = u._id.toString();
     }
 
@@ -593,49 +597,33 @@ router.post('/unblock-user', requireAuth, async (req, res) => {
     const updatedUser = await User.findByIdAndUpdate(
       req.user.id,
       { $pull: { 'privacySettings.blockedUsers': new mongoose.Types.ObjectId(targetId) } },
-      { new: true }
+      { new: true },
     ).populate('privacySettings.blockedUsers', 'username name profileImage');
 
     return res.json({
       ok: true,
       message: 'User unblocked',
-      blockedUsers: (updatedUser?.privacySettings?.blockedUsers || []).map((u: any) => ({
-        id: u._id.toString(),
-        username: u.username,
-        name: u.name || '',
-        profileImage: u.profileImage || '',
-      })),
+      blockedUsers: formatBlockedUsers(updatedUser?.privacySettings?.blockedUsers),
     });
-  } catch (err: any) {
-    console.error('[auth] unblock-user error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to unblock user' });
+  } catch (err) {
+    return sendRouteError(res, 'unblock-user', err, 'Failed to unblock user');
   }
 });
 
-// GET /api/auth/blocked-users - Get populated list of blocked users
 router.get('/blocked-users', requireAuth, async (req, res) => {
   try {
     const user = await User.findById(req.user.id).populate(
       'privacySettings.blockedUsers',
-      'username name profileImage'
+      'username name profileImage',
     );
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    const blockedList = (user.privacySettings?.blockedUsers || []).map((u: any) => ({
-      id: u._id.toString(),
-      username: u.username,
-      name: u.name || '',
-      profileImage: u.profileImage || '',
-    }));
-
-    return res.json({ ok: true, blockedUsers: blockedList });
-  } catch (err: any) {
-    console.error('[auth] get-blocked-users error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to fetch blocked users' });
+    return res.json({ ok: true, blockedUsers: formatBlockedUsers(user.privacySettings?.blockedUsers) });
+  } catch (err) {
+    return sendRouteError(res, 'get-blocked-users', err, 'Failed to fetch blocked users');
   }
 });
 
-// GET /api/auth/export-data - GDPR/CCPA Data Subject Access Request
 router.get('/export-data', requireAuth, async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
@@ -681,13 +669,11 @@ router.get('/export-data', requireAuth, async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Content-Disposition', `attachment; filename=droptalk_export_${user.username}.json`);
     return res.json(exportData);
-  } catch (err: any) {
-    console.error('[auth] export-data error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to export account data' });
+  } catch (err) {
+    return sendRouteError(res, 'export-data', err, 'Failed to export account data');
   }
 });
 
-// DELETE /api/auth/delete-account - Account Erasure (Right to be Forgotten)
 router.delete('/delete-account', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
@@ -695,13 +681,11 @@ router.delete('/delete-account', requireAuth, async (req, res) => {
     const { Room } = await import('../rooms/room.model');
     const { Notification } = await import('../notifications/notification.model');
 
-    // Delete direct message rooms involving this user first
     await Room.deleteMany({
       isDM: true,
       'members.user': userObjectId,
     });
 
-    // Remove user from remaining room memberships, encrypted keys & pending requests
     await Room.updateMany(
       { 'members.user': userObjectId },
       {
@@ -710,41 +694,35 @@ router.delete('/delete-account', requireAuth, async (req, res) => {
           encryptedKeys: { user: userObjectId },
           pendingRequests: { user: userObjectId },
         },
-      }
+      },
     );
 
-    // Clean up notifications for or by this user
     await Notification.deleteMany({
       $or: [{ user: userObjectId }, { actor: userObjectId }],
     });
 
-    // Remove this user's ID from other users' blocked list
     await User.updateMany(
       { 'privacySettings.blockedUsers': userObjectId },
-      { $pull: { 'privacySettings.blockedUsers': userObjectId } }
+      { $pull: { 'privacySettings.blockedUsers': userObjectId } },
     );
 
-    // Delete user OTPs
     const user = await User.findById(userId);
     if (user?.email) {
       await Otp.deleteMany({ email: user.email });
     }
 
-    // Delete User record
     await User.findByIdAndDelete(userId);
 
-    // Clean up presence in Redis
     try {
       const { decrementPresence } = await import('../presence/presence.service');
       await decrementPresence(userId);
     } catch {
-      // ignore redis cleanup error
+      // Redis presence cleanup is best-effort after account deletion.
     }
 
     return res.json({ ok: true, message: 'Account and associated credentials successfully deleted' });
-  } catch (err: any) {
-    console.error('[auth] delete-account error:', err?.message || err);
-    res.status(500).json({ error: err?.message || 'Failed to delete account' });
+  } catch (err) {
+    return sendRouteError(res, 'delete-account', err, 'Failed to delete account');
   }
 });
 

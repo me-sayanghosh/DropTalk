@@ -23,3 +23,7 @@ export function generateKeyId(): string {
 export function generateAutoUsername(): string {
   return `user_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 }
+
+export function getErrorMessage(err: unknown, fallback = 'Internal server error'): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
