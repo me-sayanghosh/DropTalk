@@ -1,6 +1,29 @@
 import { useState, useEffect } from 'react';
+import type { Room } from '../../../types';
 
-export default function QuickSwitcherModal({ isOpen, onClose, rooms = [], conversations = [], onSelectChannel, onSelectDM }: any) {
+interface QuickSwitcherModalProps {
+  isOpen?: boolean;
+  onClose?: () => void;
+  rooms?: Room[];
+  conversations?: Room[];
+  onSelectChannel?: (room: Room) => void;
+  onSelectRoom?: (room: Room) => void;
+  onSelectDM?: (dm: Room) => void;
+}
+
+type SwitcherEntry =
+  | { type: 'channel'; item: Room; id: string; name: string }
+  | { type: 'dm'; item: Room; id: string; name: string };
+
+export default function QuickSwitcherModal({
+  isOpen = true,
+  onClose,
+  rooms = [],
+  conversations = [],
+  onSelectChannel,
+  onSelectRoom,
+  onSelectDM,
+}: QuickSwitcherModalProps) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
 
@@ -18,13 +41,20 @@ export default function QuickSwitcherModal({ isOpen, onClose, rooms = [], conver
 
   if (!isOpen) return null;
 
-  const filteredChannels = rooms.filter((r: any) => !r.isDM && r.name.toLowerCase().includes(query.toLowerCase()));
-  const filteredDMs = conversations.filter((c: any) => c.partner?.username?.toLowerCase().includes(query.toLowerCase()));
+  const q = query.toLowerCase();
+  const filteredChannels = rooms.filter((r) => !r.isDM && r.name.toLowerCase().includes(q));
+  const filteredDMs = conversations.filter((c) => c.partner?.username?.toLowerCase().includes(q));
 
-  const allItems = [
-    ...filteredChannels.map((c: any) => ({ type: 'channel', item: c, id: `c-${c.id}`, name: `#${c.name}` })),
-    ...filteredDMs.map((d: any) => ({ type: 'dm', item: d, id: `d-${d.id}`, name: `@${d.partner?.username}` })),
+  const allItems: SwitcherEntry[] = [
+    ...filteredChannels.map((c) => ({ type: 'channel' as const, item: c, id: `c-${c.id}`, name: `#${c.name}` })),
+    ...filteredDMs.map((d) => ({ type: 'dm' as const, item: d, id: `d-${d.id}`, name: `@${d.partner?.username}` })),
   ];
+
+  function selectEntry(target: SwitcherEntry) {
+    if (target.type === 'channel') (onSelectChannel || onSelectRoom)?.(target.item);
+    else onSelectDM?.(target.item);
+    onClose?.();
+  }
 
   function handleKeyDown(e: React.KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -39,13 +69,7 @@ export default function QuickSwitcherModal({ isOpen, onClose, rooms = [], conver
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (allItems[selectedIndex]) {
-        const target = allItems[selectedIndex];
-        if (target.type === 'channel') {
-          onSelectChannel(target.item);
-        } else {
-          onSelectDM(target.item);
-        }
-        onClose();
+        selectEntry(allItems[selectedIndex]);
       }
     }
   }
@@ -86,14 +110,7 @@ export default function QuickSwitcherModal({ isOpen, onClose, rooms = [], conver
                 key={item.id}
                 className={`quick-switcher-item ${idx === selectedIndex ? 'selected' : ''}`}
                 onMouseEnter={() => setSelectedIndex(idx)}
-                onClick={() => {
-                  if (item.type === 'channel') {
-                    onSelectChannel(item.item);
-                  } else {
-                    onSelectDM(item.item);
-                  }
-                  onClose();
-                }}
+                onClick={() => selectEntry(item)}
               >
                 <span className="quick-switcher-type-icon">{item.type === 'channel' ? '#' : '@'}</span>
                 <span className="quick-switcher-name">{item.name}</span>

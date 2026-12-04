@@ -1,6 +1,11 @@
 import React, { useEffect } from 'react';
 
-export default function KeyboardShortcutsModal({ isOpen, onClose }: any) {
+interface KeyboardShortcutsModalProps {
+  isOpen: boolean;
+  onClose?: () => void;
+}
+
+export default function KeyboardShortcutsModal({ isOpen, onClose }: KeyboardShortcutsModalProps) {
   useEffect(() => {
     if (!isOpen) return;
     function handleKeyDown(e: KeyboardEvent) {

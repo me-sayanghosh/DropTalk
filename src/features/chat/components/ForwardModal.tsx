@@ -1,7 +1,27 @@
 import { useState } from 'react';
+import type { Message, Room } from '../../../types';
+import type { ForwardTarget } from '../hooks/useChat';
 
-export default function ForwardModal({ message, rooms = [], conversations = [], onClose, onForward }) {
-  const [selectedTarget, setSelectedTarget] = useState(null); // { id, type: 'channel'|'dm', name }
+interface ForwardTargetSelection extends ForwardTarget {
+  name: string;
+}
+
+interface ForwardModalProps {
+  message: Message | null;
+  rooms?: Room[];
+  conversations?: Room[];
+  onClose: () => void;
+  onForward: (target: ForwardTargetSelection, message: Message) => Promise<void> | void;
+}
+
+export default function ForwardModal({
+  message,
+  rooms = [],
+  conversations = [],
+  onClose,
+  onForward,
+}: ForwardModalProps) {
+  const [selectedTarget, setSelectedTarget] = useState<ForwardTargetSelection | null>(null);
   const [search, setSearch] = useState('');
   const [sending, setSending] = useState(false);
 

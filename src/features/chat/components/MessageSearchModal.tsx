@@ -1,12 +1,25 @@
 import { useState, useEffect, useRef } from 'react';
 import { api } from '../../../shared/utils/api';
 import { formatMessageTime } from '../../../shared/utils/dateUtils';
+import type { Message } from '../../../types';
 
-export default function MessageSearchModal({ roomId, isOpen, onClose, onJumpToMessage }) {
+interface MessageSearchModalProps {
+  roomId?: string;
+  isOpen: boolean;
+  onClose: () => void;
+  onJumpToMessage: (messageId: string) => void;
+}
+
+export default function MessageSearchModal({
+  roomId,
+  isOpen,
+  onClose,
+  onJumpToMessage,
+}: MessageSearchModalProps) {
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState([]);
+  const [results, setResults] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
-  const searchTimeoutRef = useRef(null);
+  const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (!isOpen || !roomId) return;
@@ -21,7 +34,9 @@ export default function MessageSearchModal({ roomId, isOpen, onClose, onJumpToMe
     setLoading(true);
     searchTimeoutRef.current = setTimeout(async () => {
       try {
-        const res = await api.get(`/rooms/${roomId}/messages/search?q=${encodeURIComponent(query.trim())}`);
+        const res = await api.get<{ messages?: Message[] }>(
+          `/rooms/${roomId}/messages/search?q=${encodeURIComponent(query.trim())}`,
+        );
         setResults(res.data.messages || []);
       } catch (err) {
         console.error('Search error:', err);
@@ -46,7 +61,7 @@ export default function MessageSearchModal({ roomId, isOpen, onClose, onJumpToMe
 
   if (!isOpen) return null;
 
-  function highlightQuery(text, q) {
+  function highlightQuery(text: string, q: string) {
     if (!text || !q) return text;
     const parts = text.split(new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi'));
     return parts.map((part, i) =>
@@ -99,7 +114,9 @@ export default function MessageSearchModal({ roomId, isOpen, onClose, onJumpToMe
               }}
             >
               <div className="result-header">
-                <span className="result-sender">@{msg.sender?.username || 'User'}</span>
+                <span className="result-sender">
+                  @{(typeof msg.sender === 'object' ? msg.sender?.username : msg.senderUsername) || 'User'}
+                </span>
                 <span className="result-time">{formatMessageTime(msg.createdAt)}</span>
               </div>
               <p className="result-text">{highlightQuery(msg.text, query.trim())}</p>

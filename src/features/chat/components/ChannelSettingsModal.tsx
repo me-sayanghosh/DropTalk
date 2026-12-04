@@ -1,13 +1,20 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type FormEvent } from 'react';
 import { api } from '../../../shared/utils/api';
+import type { Room } from '../../../types';
 
-export default function ChannelSettingsModal({ room, onClose, onUpdated }) {
+interface ChannelSettingsModalProps {
+  room: Room | null;
+  onClose: () => void;
+  onUpdated?: (room: Room) => void;
+}
+
+export default function ChannelSettingsModal({ room, onClose, onUpdated }: ChannelSettingsModalProps) {
   const [name, setName] = useState(room?.name || '');
   const [topic, setTopic] = useState(room?.topic || '');
   const [category, setCategory] = useState(room?.category || 'General');
-  const [slowMode, setSlowMode] = useState(room?.slowMode || 0);
+  const [slowMode, setSlowMode] = useState<number | string>(room?.slowMode || 0);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -19,12 +26,13 @@ export default function ChannelSettingsModal({ room, onClose, onUpdated }) {
 
   if (!room) return null;
 
-  async function handleSubmit(e) {
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (!room) return;
     setError(null);
     setSaving(true);
     try {
-      const res = await api.put(`/rooms/${room.id}/settings`, {
+      const res = await api.put<{ room: Room }>(`/rooms/${room.id}/settings`, {
         name,
         topic,
         category,
@@ -32,8 +40,9 @@ export default function ChannelSettingsModal({ room, onClose, onUpdated }) {
       });
       onUpdated?.(res.data.room);
       onClose();
-    } catch (err) {
-      setError(err.response?.data?.error || err.message || 'Failed to save settings');
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { error?: string } }; message?: string };
+      setError(axiosErr.response?.data?.error || axiosErr.message || 'Failed to save settings');
     } finally {
       setSaving(false);
     }

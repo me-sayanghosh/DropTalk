@@ -1,6 +1,14 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, type FormEvent } from 'react';
+import type { RoomType } from '../../../types';
 
-const ROOM_TYPES = [
+const ROOM_TYPES: Array<{
+  id: RoomType;
+  label: string;
+  desc: string;
+  icon: React.ReactNode;
+  color: string;
+  bg: string;
+}> = [
   {
     id: 'public',
     label: 'Public',
@@ -43,13 +51,18 @@ const ROOM_TYPES = [
   },
 ];
 
-export default function CreateChannelModal({ onClose, onCreate }) {
+interface CreateChannelModalProps {
+  onClose: () => void;
+  onCreate: (name: string, type: RoomType, duration?: number) => Promise<void> | void;
+}
+
+export default function CreateChannelModal({ onClose, onCreate }: CreateChannelModalProps) {
   const [name, setName] = useState('');
-  const [type, setType] = useState('public');
-  const [duration, setDuration] = useState(60); // minutes, only for ephemeral
+  const [type, setType] = useState<RoomType>('public');
+  const [duration, setDuration] = useState(60);
   const [err, setErr] = useState('');
   const [loading, setLoading] = useState(false);
-  const inputRef = useRef(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const DURATIONS = [
     { label: '15 min', value: 15 },
@@ -59,21 +72,19 @@ export default function CreateChannelModal({ onClose, onCreate }) {
     { label: '24 hours', value: 1440 },
   ];
 
-  // Focus input on mount
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
-  // Close on Escape
   useEffect(() => {
-    function onKey(e) {
+    function onKey(e: KeyboardEvent) {
       if (e.key === 'Escape') onClose();
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  async function submit(e) {
+  async function submit(e: FormEvent) {
     e.preventDefault();
     setErr('');
     const trimmed = name.trim();
@@ -89,8 +100,9 @@ export default function CreateChannelModal({ onClose, onCreate }) {
     try {
       await onCreate(trimmed, type, type === 'ephemeral' ? duration : undefined);
       onClose();
-    } catch (ex) {
-      setErr(ex.response?.data?.error || ex.message || 'Failed to create channel.');
+    } catch (ex: unknown) {
+      const axiosErr = ex as { response?: { data?: { error?: string } }; message?: string };
+      setErr(axiosErr.response?.data?.error || axiosErr.message || 'Failed to create channel.');
     } finally {
       setLoading(false);
     }
