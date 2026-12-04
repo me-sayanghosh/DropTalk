@@ -9,7 +9,7 @@ import { User } from './user.model';
 import { Otp } from './otp.model';
 import { requireAuth } from '../../shared/middleware/auth';
 import { sendOtpEmail } from '../../shared/utils/mailer';
-import { TOKEN_EXPIRY, USERNAME_REGEX, USERNAME_MIN_LENGTH, USERNAME_MAX_LENGTH, JWT_SECRET } from '../../shared/utils/constants';
+import { TOKEN_EXPIRY, USERNAME_REGEX, USERNAME_MIN_LENGTH, USERNAME_MAX_LENGTH, getRuntimeJwtSecret } from '../../shared/utils/constants';
 import { parseExpiry, escapeRegex, generateAutoUsername, getErrorMessage } from '../../shared/utils/helpers';
 import redis from '../../shared/config/redis';
 import { getPresence } from '../presence/presence.service';
@@ -32,7 +32,7 @@ interface BlockedUserRef {
 }
 
 function signAccessToken(user: { _id: mongoose.Types.ObjectId; username: string }) {
-  return jwt.sign({ sub: user._id.toString(), username: user.username }, JWT_SECRET, {
+  return jwt.sign({ sub: user._id.toString(), username: user.username }, getRuntimeJwtSecret(), {
     expiresIn: TOKEN_EXPIRY.access as SignOptions['expiresIn'],
   });
 }

@@ -3,12 +3,30 @@ interface CacheItem<T> {
   expiresAt: number;
 }
 
+const MAX_CACHE_ENTRIES = 2000;
+
+function wildcardToRegex(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`);
+}
+
 class CacheService {
   private cache = new Map<string, CacheItem<unknown>>();
   private stats = { hits: 0, misses: 0, keys: 0 };
 
   set<T>(key: string, value: T, ttlSeconds = 300): void {
-    const expiresAt = Date.now() + ttlSeconds * 1000;
+    const now = Date.now();
+    if (this.cache.size >= MAX_CACHE_ENTRIES) {
+      for (const [k, v] of this.cache) {
+        if (now > v.expiresAt) this.cache.delete(k);
+      }
+      while (this.cache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = this.cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.cache.delete(oldestKey);
+      }
+    }
+    const expiresAt = now + ttlSeconds * 1000;
     this.cache.set(key, { value, expiresAt });
     this.stats.keys = this.cache.size;
   }
@@ -35,7 +53,7 @@ class CacheService {
     if (!keyPattern.includes('*')) {
       this.cache.delete(keyPattern);
     } else {
-      const regex = new RegExp('^' + keyPattern.replace(/\*/g, '.*') + '$');
+      const regex = wildcardToRegex(keyPattern);
       for (const key of this.cache.keys()) {
         if (regex.test(key)) {
           this.cache.delete(key);

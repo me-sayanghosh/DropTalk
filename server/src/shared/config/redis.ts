@@ -22,24 +22,33 @@ class InMemoryRedis {
   _timers = new Map<string, ReturnType<typeof setTimeout>>();
 
   /* ── helpers ── */
-  _expire(key, ms) {
+  _expire(key: string, ms: number) {
     if (this._timers.has(key)) clearTimeout(this._timers.get(key));
-    this._timers.set(key, setTimeout(() => {
+    const timer = setTimeout(() => {
       this._kv.delete(key);
       this._hash.delete(key);
       this._set.delete(key);
       this._zset.delete(key);
       this._timers.delete(key);
-    }, ms));
+    }, ms);
+    timer.unref?.();
+    this._timers.set(key, timer);
   }
 
   /* ── string commands ── */
-  async set(key, value, ...args) {
+  async set(key: string, value: string, ...args: unknown[]) {
+    const upperArgs = args.map((a) => (typeof a === 'string' ? a.toUpperCase() : a));
+    if (upperArgs.includes('NX') && this._kv.has(key)) {
+      return null;
+    }
     this._kv.set(key, String(value));
-    // handle PX ttl: set key value PX <ms>
-    const pxIdx = args.indexOf('PX');
+    const pxIdx = upperArgs.indexOf('PX');
     if (pxIdx !== -1 && args[pxIdx + 1] != null) {
       this._expire(key, Number(args[pxIdx + 1]));
+    }
+    const exIdx = upperArgs.indexOf('EX');
+    if (exIdx !== -1 && args[exIdx + 1] != null) {
+      this._expire(key, Number(args[exIdx + 1]) * 1000);
     }
     return 'OK';
   }
@@ -133,8 +142,9 @@ class InMemoryRedis {
   async expire(key, seconds) { this._expire(key, Number(seconds) * 1000); return 1; }
 
   /* ── scan (simplified) ── */
-  async scan(cursor, _match, pattern, _count, _countVal) {
-    const regex = new RegExp('^' + pattern.replace(/\*/g, '.*') + '$');
+  async scan(_cursor: string | number, _match?: string, pattern = '*', _count?: string, _countVal?: number) {
+    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    const regex = new RegExp(`^${escaped}$`);
     const allKeys = [
       ...this._kv.keys(),
       ...this._hash.keys(),
@@ -176,9 +186,15 @@ class InMemoryRedis {
 
   /* ── connection stubs ── */
   duplicate() { return this; }
-  on(_event, _fn) { return this; }
-  async quit() {}
-  disconnect() {}
+  on(_event: string, _fn: (...args: unknown[]) => void) { return this; }
+  async quit() {
+    for (const timer of this._timers.values()) clearTimeout(timer);
+    this._timers.clear();
+  }
+  disconnect() {
+    for (const timer of this._timers.values()) clearTimeout(timer);
+    this._timers.clear();
+  }
 }
 
 try {

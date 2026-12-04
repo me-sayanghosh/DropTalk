@@ -67,7 +67,7 @@ export function createApp({ disableCSP = false } = {}) {
     message: { error: 'Too many attempts, please try again after 15 minutes' },
     standardHeaders: true,
     legacyHeaders: false,
-    skip: (req) => req.path === '/me' || req.path === '/refresh' || req.path.startsWith('/check-username'),
+    skip: (req) => req.path === '/me' || req.path.startsWith('/check-username'),
   });
 
   app.use('/api/auth', authLimiter, authRoutes);
@@ -90,8 +90,11 @@ export function createApp({ disableCSP = false } = {}) {
     statusCode?: number;
   }
 
-  app.use((err: HttpErrorLike, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  app.use((err: HttpErrorLike, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     console.error('[server error]:', err?.message || err);
+    if (res.headersSent) {
+      return next(err);
+    }
     const status =
       (typeof err?.status === 'number' && err.status) ||
       (typeof err?.statusCode === 'number' && err.statusCode) ||

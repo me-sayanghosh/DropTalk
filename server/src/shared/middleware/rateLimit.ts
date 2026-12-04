@@ -10,14 +10,20 @@ export async function checkSocketRateLimit(
   const windowStart = now - windowMs;
 
   try {
-    const multi = redis.multi();
-    multi.zremrangebyscore(key, 0, windowStart);
-    multi.zadd(key, now, `${now}:${Math.random()}`);
-    multi.zcard(key);
-    multi.pexpire(key, windowMs);
-    const results = await multi.exec();
-    const count = Number(results?.[2]?.[1] ?? 0);
-    return count <= max;
+    const checkMulti = redis.multi();
+    checkMulti.zremrangebyscore(key, 0, windowStart);
+    checkMulti.zcard(key);
+    const checkResults = await checkMulti.exec();
+    const count = Number(checkResults?.[1]?.[1] ?? 0);
+    if (count >= max) {
+      return false;
+    }
+
+    const recordMulti = redis.multi();
+    recordMulti.zadd(key, now, `${now}:${Math.random()}`);
+    recordMulti.pexpire(key, windowMs);
+    await recordMulti.exec();
+    return true;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error('[ratelimit] redis error:', msg);
