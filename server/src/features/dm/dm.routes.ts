@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import mongoose from 'mongoose';
 import { Room } from '../rooms/room.model';
 import { Message } from '../messages/message.model';
@@ -7,15 +7,57 @@ import { requireAuth } from '../../shared/middleware/auth';
 import { getIO } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { createNotification } from '../notifications/notifications.service';
+import { getErrorMessage } from '../../shared/utils/helpers';
 
 const router = Router();
 router.use(requireAuth);
 
-/**
- * POST /api/dm/send
- * Create or reuse a pending DM room, send the initial message.
- * Body: { toUserId, text }
- */
+const DISAPPEARING_MS: Record<string, number> = {
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  '90d': 90 * 24 * 60 * 60 * 1000,
+};
+
+async function checkDMBlockStatus(
+  userId: string,
+  partnerId: string,
+  res: Response,
+  actionLabel = 'message',
+): Promise<boolean> {
+  const [currentUser, partnerUser] = await Promise.all([
+    User.findById(userId),
+    User.findById(partnerId),
+  ]);
+  if ((partnerUser?.privacySettings?.blockedUsers || []).some((id) => id.toString() === userId)) {
+    res.status(403).json({
+      error: actionLabel === 'accept'
+        ? 'You cannot accept requests from this user'
+        : 'You cannot message this user',
+    });
+    return true;
+  }
+  if ((currentUser?.privacySettings?.blockedUsers || []).some((id) => id.toString() === partnerId)) {
+    res.status(400).json({
+      error: actionLabel === 'accept'
+        ? 'You have blocked this user. Unblock to accept request.'
+        : 'You have blocked this user. Unblock to send a message.',
+    });
+    return true;
+  }
+  return false;
+}
+
+async function findExistingDMMessage(clientMsgId: string, fallbackUser: { id: string; username: string }) {
+  const existing = await Message.findOne({ clientMsgId }).populate('sender', 'username profileImage');
+  if (!existing) return null;
+  const client = existing.toClient();
+  return {
+    ...client,
+    sender: client.sender || { id: fallbackUser.id, username: fallbackUser.username },
+    senderUsername: client.senderUsername || fallbackUser.username,
+  };
+}
+
 router.post('/send', async (req, res) => {
   try {
     const { toUserId, text, attachments = [] } = req.body || {};
@@ -29,34 +71,18 @@ router.post('/send', async (req, res) => {
       return res.status(400).json({ error: 'Cannot DM yourself' });
     }
 
-    const toUser = await User.findById(toUserId);
+    const [toUser, fromUser] = await Promise.all([User.findById(toUserId), User.findById(fromUserId)]);
     if (!toUser) return res.status(404).json({ error: 'User not found' });
-
-    const fromUser = await User.findById(fromUserId);
     if (!fromUser) return res.status(404).json({ error: 'Sender not found' });
 
-    const toUserBlockedFrom = (toUser.privacySettings?.blockedUsers || []).some(
-      (id: any) => id.toString() === fromUserId
-    );
-    if (toUserBlockedFrom) {
-      return res.status(403).json({ error: 'You cannot message this user' });
-    }
+    if (await checkDMBlockStatus(fromUserId, String(toUserId), res)) return;
 
-    const fromUserBlockedTo = (fromUser.privacySettings?.blockedUsers || []).some(
-      (id: any) => id.toString() === toUserId
-    );
-    if (fromUserBlockedTo) {
-      return res.status(400).json({ error: 'You have blocked this user. Unblock to send a message.' });
-    }
-
-    // Reuse existing DM room between these two users (either direction)
     let room = await Room.findOne({
       isDM: true,
       'members.user': { $all: [fromUserId, toUserId] },
     });
 
     if (!room) {
-      // Unique room name for the DM pair
       const dmName = `dm-${[fromUserId, toUserId].sort().join('-')}`;
       room = await Room.create({
         name: dmName,
@@ -72,11 +98,8 @@ router.post('/send', async (req, res) => {
       });
     }
 
-    // Only send initial message if room is still pending (no messages yet)
-    // or if it's already accepted (free chat)
     const existingCount = await Message.countDocuments({ room: room._id });
     if (room.dmStatus === 'pending' && existingCount > 0) {
-      // Pending room already has the initial message — just return the room
       return res.json({ room: room.toClient(), alreadySent: true });
     }
 
@@ -93,13 +116,11 @@ router.post('/send', async (req, res) => {
       sender: { id: fromUserId, username: req.user.username },
     };
 
-    // Notify both parties in real-time
     io?.to(room._id.toString()).emit('message:new', {
       roomId: room._id.toString(),
       message: payload,
     });
 
-    // Notify the recipient of a new pending DM scoped to their user room
     io?.to(`user:${toUserId}`).emit('dm:new-request', {
       roomId: room._id.toString(),
       fromUserId,
@@ -107,7 +128,6 @@ router.post('/send', async (req, res) => {
       toUserId,
     });
 
-    // Persist notification for DM recipient
     createNotification({
       userId: toUserId,
       actorId: fromUserId,
@@ -117,52 +137,43 @@ router.post('/send', async (req, res) => {
       link: '/chat',
       roomId: room._id,
       messageId: msg._id,
-    }).catch((e) => console.error('[dm notification] error:', e.message));
+    }).catch((e) => console.error('[dm notification] error:', getErrorMessage(e)));
 
     res.status(201).json({ room: room.toClient(), message: payload });
   } catch (err) {
-    console.error('[dm] send error:', err.message);
+    console.error('[dm] send error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-/**
- * GET /api/dm/conversations
- * List all DM conversations for the current user (pending + accepted).
- */
 router.get('/conversations', async (req, res) => {
   try {
     const userId = req.user.id;
-
     const rooms = await Room.find({
       isDM: true,
       'members.user': userId,
     }).sort({ updatedAt: -1 });
 
-    // Enrich with partner info and last message
     const enriched = await Promise.all(
       rooms.map(async (room) => {
-        const partnerMember = room.members.find(
-          (m) => m.user.toString() !== userId
-        );
-        const partner = partnerMember
-          ? await User.findById(partnerMember.user).lean()
-          : null;
+        const partnerMember = room.members.find((m) => m.user.toString() !== userId);
+        const partner = partnerMember ? await User.findById(partnerMember.user).lean() : null;
 
         let partnerProfileImage = partner?.profileImage || '';
         if (partner) {
           const partnerBlockedMe = (partner.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === userId
+            (id) => id.toString() === userId,
           );
-          const hideDP = !partner.privacySettings?.showProfilePicture || partner.privacySettings?.profilePhoto === 'nobody' || partnerBlockedMe;
+          const hideDP =
+            !partner.privacySettings?.showProfilePicture ||
+            partner.privacySettings?.profilePhoto === 'nobody' ||
+            partnerBlockedMe;
           if (hideDP) {
             partnerProfileImage = '';
           }
         }
 
-        const lastMsg = await Message.findOne({ room: room._id })
-          .sort({ createdAt: -1 })
-          .lean();
+        const lastMsg = await Message.findOne({ room: room._id }).sort({ createdAt: -1 }).lean();
 
         return {
           ...room.toClient(),
@@ -181,56 +192,33 @@ router.get('/conversations', async (req, res) => {
               }
             : null,
         };
-      })
+      }),
     );
 
     res.json({ conversations: enriched });
   } catch (err) {
-    console.error('[dm] list error:', err.message);
+    console.error('[dm] list error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-/**
- * POST /api/dm/:roomId/accept
- * Recipient accepts the DM request.
- */
 router.post('/:roomId/accept', async (req, res) => {
   try {
-    const { roomId } = req.params;
     const userId = req.user.id;
-
     const room = await Room.findOne({
-      _id: roomId,
+      _id: req.params.roomId,
       isDM: true,
       'members.user': userId,
     });
     if (!room) return res.status(404).json({ error: 'DM not found' });
 
-    // Only the non-initiator can accept
     if (room.dmInitiator?.toString() === userId) {
       return res.status(403).json({ error: 'Initiator cannot accept their own request' });
     }
 
     const partnerMember = (room.members || []).find((m) => m.user.toString() !== userId);
-    if (partnerMember) {
-      const partnerId = partnerMember.user.toString();
-      const [currentUser, partnerUser] = await Promise.all([
-        User.findById(userId),
-        User.findById(partnerId),
-      ]);
-      const blockedByPartner = (partnerUser?.privacySettings?.blockedUsers || []).some(
-        (id: any) => id.toString() === userId
-      );
-      if (blockedByPartner) {
-        return res.status(403).json({ error: 'You cannot accept requests from this user' });
-      }
-      const blockedPartner = (currentUser?.privacySettings?.blockedUsers || []).some(
-        (id: any) => id.toString() === partnerId
-      );
-      if (blockedPartner) {
-        return res.status(400).json({ error: 'You have blocked this user. Unblock to accept request.' });
-      }
+    if (partnerMember && (await checkDMBlockStatus(userId, partnerMember.user.toString(), res, 'accept'))) {
+      return;
     }
 
     room.dmStatus = 'accepted';
@@ -247,22 +235,16 @@ router.post('/:roomId/accept', async (req, res) => {
 
     res.json({ room: room.toClient() });
   } catch (err) {
-    console.error('[dm] accept error:', err.message);
+    console.error('[dm] accept error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-/**
- * DELETE /api/dm/:roomId
- * Recipient removes/rejects the DM request (or either party deletes the conversation).
- */
 router.delete('/:roomId', async (req, res) => {
   try {
-    const { roomId } = req.params;
     const userId = req.user.id;
-
     const room = await Room.findOne({
-      _id: roomId,
+      _id: req.params.roomId,
       isDM: true,
       'members.user': userId,
     });
@@ -271,7 +253,6 @@ router.delete('/:roomId', async (req, res) => {
     const memberIds = room.members.map((m) => m.user.toString());
     const roomIdStr = room._id.toString();
 
-    // Delete all messages and the room
     await Message.deleteMany({ room: room._id });
     await room.deleteOne();
 
@@ -285,18 +266,14 @@ router.delete('/:roomId', async (req, res) => {
 
     res.json({ ok: true });
   } catch (err) {
-    console.error('[dm] remove error:', err.message);
+    console.error('[dm] remove error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-/**
- * GET /api/dm/:roomId/messages
- * Fetch messages for a DM conversation (reuses existing message history pattern).
- */
 router.get('/:roomId/messages', async (req, res) => {
   try {
-    const { roomId } = req.params;
+    const roomId = String(req.params.roomId);
     const userId = req.user.id;
     const { after, before, limit } = req.query;
 
@@ -307,44 +284,38 @@ router.get('/:roomId/messages', async (req, res) => {
     });
     if (!room) return res.status(404).json({ error: 'DM not found' });
 
-    const query: any = { room: roomId, parentMessage: null };
-    if (after && mongoose.Types.ObjectId.isValid(after as string)) {
-      query._id = { $gt: new mongoose.Types.ObjectId(after as string) };
-    } else if (before && mongoose.Types.ObjectId.isValid(before as string)) {
-      query._id = { $lt: new mongoose.Types.ObjectId(before as string) };
+    const query: {
+      room: string;
+      parentMessage: null;
+      _id?: { $gt?: mongoose.Types.ObjectId; $lt?: mongoose.Types.ObjectId };
+    } = { room: roomId, parentMessage: null };
+    if (after && mongoose.Types.ObjectId.isValid(String(after))) {
+      query._id = { $gt: new mongoose.Types.ObjectId(String(after)) };
+    } else if (before && mongoose.Types.ObjectId.isValid(String(before))) {
+      query._id = { $lt: new mongoose.Types.ObjectId(String(before)) };
     }
 
-    const cap = Math.min(parseInt(limit as string, 10) || 50, 500);
-    let messages;
-    if (after) {
-      messages = await Message.find(query)
-        .populate('sender', 'username profileImage')
-        .sort({ _id: 1 })
-        .limit(cap);
-    } else {
-      messages = await Message.find(query)
-        .populate('sender', 'username profileImage')
-        .sort({ _id: -1 })
-        .limit(cap);
+    const cap = Math.min(parseInt(String(limit || ''), 10) || 50, 500);
+    let messages = await Message.find(query)
+      .populate('sender', 'username profileImage')
+      .sort({ _id: after ? 1 : -1 })
+      .limit(cap);
+    if (!after) {
       messages = messages.reverse();
     }
 
-    // Filter deletedFor and enrich replyTo
-    const filtered = messages.filter(
-      (m) => !m.deletedFor.some((id) => id.toString() === userId)
-    );
-
+    const filtered = messages.filter((m) => !m.deletedFor.some((id) => id.toString() === userId));
     const replyIds = filtered.map((m) => m.replyTo).filter(Boolean);
-    const replyDocs: any[] = replyIds.length
+    const replyDocs = replyIds.length
       ? await Message.find({ _id: { $in: replyIds } })
-          .populate('sender', 'username')
+          .populate<{ sender: { username?: string } | null }>('sender', 'username')
           .lean()
       : [];
     const replyMap = Object.fromEntries(
       replyDocs.map((r) => [
         r._id.toString(),
-        { text: r.text, senderUsername: (r.sender as any)?.username || 'Unknown' },
-      ])
+        { text: r.text, senderUsername: r.sender?.username || 'Unknown' },
+      ]),
     );
 
     const result = filtered.map((m) => ({
@@ -353,19 +324,15 @@ router.get('/:roomId/messages', async (req, res) => {
     }));
 
     res.json({ messages: result });
-  } catch (err: any) {
-    console.error('[dm] messages error:', err.message);
+  } catch (err) {
+    console.error('[dm] messages error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-/**
- * POST /api/dm/:roomId/messages
- * Send a message in an accepted DM via HTTP (WebSocket fallback).
- */
 router.post('/:roomId/messages', async (req, res) => {
   try {
-    const { roomId } = req.params;
+    const roomId = String(req.params.roomId);
     const userId = req.user.id;
     const {
       text = '',
@@ -394,24 +361,8 @@ router.post('/:roomId/messages', async (req, res) => {
     if (!room) return res.status(404).json({ error: 'DM not found' });
 
     const partnerMember = (room.members || []).find((m) => m.user.toString() !== userId);
-    if (partnerMember) {
-      const partnerId = partnerMember.user.toString();
-      const [senderUser, recipientUser] = await Promise.all([
-        User.findById(userId),
-        User.findById(partnerId),
-      ]);
-      const toUserBlockedFrom = (recipientUser?.privacySettings?.blockedUsers || []).some(
-        (id: any) => id.toString() === userId
-      );
-      if (toUserBlockedFrom) {
-        return res.status(403).json({ error: 'You cannot message this user' });
-      }
-      const fromUserBlockedTo = (senderUser?.privacySettings?.blockedUsers || []).some(
-        (id: any) => id.toString() === partnerId
-      );
-      if (fromUserBlockedTo) {
-        return res.status(400).json({ error: 'You have blocked this user. Unblock to send a message.' });
-      }
+    if (partnerMember && (await checkDMBlockStatus(userId, partnerMember.user.toString(), res))) {
+      return;
     }
 
     if (room.dmStatus === 'pending') {
@@ -425,32 +376,14 @@ router.post('/:roomId/messages', async (req, res) => {
     }
 
     if (clientMsgId) {
-      const existing = await Message.findOne({ clientMsgId }).populate('sender', 'username profileImage').lean();
-      if (existing) {
-        const payload = {
-          ...existing,
-          id: (existing as any)._id.toString(),
-          roomId: (existing as any).room.toString(),
-          senderId: (existing as any).sender?._id?.toString() || (existing as any).sender.toString(),
-          sender: {
-            id: (existing as any).sender?._id?.toString() || userId,
-            username: (existing as any).sender?.username || req.user.username,
-          },
-          senderUsername: (existing as any).sender?.username || req.user.username,
-        };
-        return res.json({ ok: true, message: payload });
+      const existingPayload = await findExistingDMMessage(String(clientMsgId), req.user);
+      if (existingPayload) {
+        return res.json({ ok: true, message: existingPayload });
       }
     }
 
-    // Calculate disappearing message expiration
-    let expiresAt: Date | null = null;
-    if (room.disappearingTimer === '24h') {
-      expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    } else if (room.disappearingTimer === '7d') {
-      expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    } else if (room.disappearingTimer === '90d') {
-      expiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
-    }
+    const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
+    const expiresAt = timerMs ? new Date(Date.now() + timerMs) : null;
 
     const msg = await Message.create({
       room: roomId,
@@ -470,7 +403,6 @@ router.post('/:roomId/messages', async (req, res) => {
       caption: typeof caption === 'string' ? caption.slice(0, 500) : '',
     });
 
-    // Touch room updatedAt to bump conversation in list
     room.updatedAt = new Date();
     await room.save();
 
@@ -482,24 +414,17 @@ router.post('/:roomId/messages', async (req, res) => {
       sender: {
         id: userId,
         username: req.user.username,
-        profileImage: (req.user as any).profileImage || '',
+        profileImage: (req.user as { profileImage?: string }).profileImage || '',
       },
       senderUsername: req.user.username,
     };
 
     const io = getIO();
-    io?.to(roomIdStr).emit('message:new', {
-      roomId: roomIdStr,
-      message: payload,
-    });
+    io?.to(roomIdStr).emit('message:new', { roomId: roomIdStr, message: payload });
 
-    // Notify partner
     if (partnerMember) {
       const partnerId = partnerMember.user.toString();
-      io?.to(`user:${partnerId}`).emit('message:new', {
-        roomId: roomIdStr,
-        message: payload,
-      });
+      io?.to(`user:${partnerId}`).emit('message:new', { roomId: roomIdStr, message: payload });
 
       createNotification({
         userId: partnerId,
@@ -510,30 +435,20 @@ router.post('/:roomId/messages', async (req, res) => {
         link: '/chat',
         roomId: room._id,
         messageId: msg._id,
-      }).catch((e) => console.error('[dm notification] error:', e.message));
+      }).catch((e) => console.error('[dm notification] error:', getErrorMessage(e)));
     }
 
     res.status(201).json({ ok: true, message: payload });
-  } catch (err: any) {
-    if (err.code === 11000 && req.body?.clientMsgId) {
-      const existing = await Message.findOne({ clientMsgId: req.body.clientMsgId }).populate('sender', 'username profileImage').lean();
-      if (existing) {
-        const payload = {
-          ...existing,
-          id: (existing as any)._id.toString(),
-          roomId: (existing as any).room.toString(),
-          senderId: (existing as any).sender?._id?.toString() || (existing as any).sender.toString(),
-          sender: {
-            id: (existing as any).sender?._id?.toString() || req.user.id,
-            username: (existing as any).sender?.username || req.user.username,
-          },
-          senderUsername: (existing as any).sender?.username || req.user.username,
-        };
-        return res.json({ ok: true, message: payload });
+  } catch (err) {
+    if ((err as { code?: number }).code === 11000 && req.body?.clientMsgId) {
+      const existingPayload = await findExistingDMMessage(String(req.body.clientMsgId), req.user);
+      if (existingPayload) {
+        return res.json({ ok: true, message: existingPayload });
       }
     }
-    console.error('[dm] post message error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
+    const message = getErrorMessage(err);
+    console.error('[dm] post message error:', message);
+    res.status(500).json({ error: message });
   }
 });
 
