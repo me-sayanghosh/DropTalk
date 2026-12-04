@@ -39,53 +39,53 @@ const ROOM_TYPES = [
 
 const DEFAULT_LISTS = ['General', 'Work', 'Projects', 'Development', 'Random'];
 
+function usePersistedState<T>(key: string, fallback: T): [T, React.Dispatch<React.SetStateAction<T>>] {
+  const [value, setValue] = useState<T>(() => {
+    if (typeof window === 'undefined') return fallback;
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? (JSON.parse(raw) as T) : fallback;
+    } catch {
+      return fallback;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem(key, JSON.stringify(value));
+    }
+  }, [key, value]);
+
+  return [value, setValue];
+}
+
 export default function Channels({
   rooms, current, onSelect, onLeave, onRequestJoin,
   memberRooms, pendingRooms, onOpenCreate, onOpenSearch, onOpenNotifications, unreadNotifCount = 0, unreadCounts, mentionAlerts,
   onMarkAsRead, onClearChat, loading = false,
-}) {
-  const [collapsedCategories, setCollapsedCategories] = useState({});
-  const [activeMenuRoomId, setActiveMenuRoomId] = useState(null);
-  const [showAddToListRoomId, setShowAddToListRoomId] = useState(null);
-  const menuRef = useRef(null);
+}: any) {
+  const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
+  const [activeMenuRoomId, setActiveMenuRoomId] = useState<string | null>(null);
+  const [showAddToListRoomId, setShowAddToListRoomId] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
 
-  // Persistent States in localStorage
-  const [pinnedRoomIds, setPinnedRoomIds] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('droptalk_pinned_rooms') || '[]'); } catch { return []; }
-  });
+  const [pinnedRoomIds, setPinnedRoomIds] = usePersistedState<string[]>('droptalk_pinned_rooms', []);
+  const [favouriteRoomIds, setFavouriteRoomIds] = usePersistedState<string[]>('droptalk_favourite_rooms', []);
+  const [mutedRoomIds, setMutedRoomIds] = usePersistedState<string[]>('droptalk_muted_rooms', []);
+  const [archivedRoomIds, setArchivedRoomIds] = usePersistedState<string[]>('droptalk_archived_rooms', []);
+  const [customRoomCategories, setCustomRoomCategories] = usePersistedState<Record<string, string>>(
+    'droptalk_custom_categories',
+    {}
+  );
 
-  const [favouriteRoomIds, setFavouriteRoomIds] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('droptalk_favourite_rooms') || '[]'); } catch { return []; }
-  });
-
-  const [mutedRoomIds, setMutedRoomIds] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('droptalk_muted_rooms') || '[]'); } catch { return []; }
-  });
-
-  const [archivedRoomIds, setArchivedRoomIds] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('droptalk_archived_rooms') || '[]'); } catch { return []; }
-  });
-
-  const [customRoomCategories, setCustomRoomCategories] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('droptalk_custom_categories') || '{}'); } catch { return {}; }
-  });
-
-  // Sync to localStorage
-  useEffect(() => { localStorage.setItem('droptalk_pinned_rooms', JSON.stringify(pinnedRoomIds)); }, [pinnedRoomIds]);
-  useEffect(() => { localStorage.setItem('droptalk_favourite_rooms', JSON.stringify(favouriteRoomIds)); }, [favouriteRoomIds]);
-  useEffect(() => { localStorage.setItem('droptalk_muted_rooms', JSON.stringify(mutedRoomIds)); }, [mutedRoomIds]);
-  useEffect(() => { localStorage.setItem('droptalk_archived_rooms', JSON.stringify(archivedRoomIds)); }, [archivedRoomIds]);
-  useEffect(() => { localStorage.setItem('droptalk_custom_categories', JSON.stringify(customRoomCategories)); }, [customRoomCategories]);
-
-  // Global click & esc listener to dismiss context menu
   useEffect(() => {
-    function handleClickOutside(e) {
-      if (menuRef.current && !menuRef.current.contains(e.target)) {
+    function handleClickOutside(e: MouseEvent) {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setActiveMenuRoomId(null);
         setShowAddToListRoomId(null);
       }
     }
-    function handleEscape(e) {
+    function handleEscape(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         setActiveMenuRoomId(null);
         setShowAddToListRoomId(null);
@@ -99,44 +99,26 @@ export default function Channels({
     };
   }, []);
 
-  function toggleCategory(cat) {
+  function toggleCategory(cat: string) {
     setCollapsedCategories((prev) => ({ ...prev, [cat]: !prev[cat] }));
   }
 
-  // Toggle Handlers
-  function togglePin(roomId, e) {
+  function toggleRoomFlag(
+    setter: React.Dispatch<React.SetStateAction<string[]>>,
+    roomId: string,
+    e?: React.MouseEvent
+  ) {
     e?.stopPropagation();
-    setPinnedRoomIds((prev) =>
-      prev.includes(roomId) ? prev.filter((id) => id !== roomId) : [...prev, roomId]
-    );
+    setter((prev) => (prev.includes(roomId) ? prev.filter((id) => id !== roomId) : [...prev, roomId]));
     setActiveMenuRoomId(null);
   }
 
-  function toggleFavourite(roomId, e) {
-    e?.stopPropagation();
-    setFavouriteRoomIds((prev) =>
-      prev.includes(roomId) ? prev.filter((id) => id !== roomId) : [...prev, roomId]
-    );
-    setActiveMenuRoomId(null);
-  }
+  const togglePin = (roomId: string, e?: React.MouseEvent) => toggleRoomFlag(setPinnedRoomIds, roomId, e);
+  const toggleFavourite = (roomId: string, e?: React.MouseEvent) => toggleRoomFlag(setFavouriteRoomIds, roomId, e);
+  const toggleMute = (roomId: string, e?: React.MouseEvent) => toggleRoomFlag(setMutedRoomIds, roomId, e);
+  const toggleArchive = (roomId: string, e?: React.MouseEvent) => toggleRoomFlag(setArchivedRoomIds, roomId, e);
 
-  function toggleMute(roomId, e) {
-    e?.stopPropagation();
-    setMutedRoomIds((prev) =>
-      prev.includes(roomId) ? prev.filter((id) => id !== roomId) : [...prev, roomId]
-    );
-    setActiveMenuRoomId(null);
-  }
-
-  function toggleArchive(roomId, e) {
-    e?.stopPropagation();
-    setArchivedRoomIds((prev) =>
-      prev.includes(roomId) ? prev.filter((id) => id !== roomId) : [...prev, roomId]
-    );
-    setActiveMenuRoomId(null);
-  }
-
-  function handleAssignCategory(roomId, categoryName, e) {
+  function handleAssignCategory(roomId: string, categoryName: string, e?: React.MouseEvent) {
     e?.stopPropagation();
     setCustomRoomCategories((prev) => ({ ...prev, [roomId]: categoryName }));
     setShowAddToListRoomId(null);
