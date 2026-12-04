@@ -196,7 +196,11 @@ router.put('/:roomId', async (req, res) => {
     }
 
     const { name, type, inactivityMinutes } = req.body || {};
-    if (name && name.trim()) room.name = name.trim();
+    if (name && name.trim() && name.trim() !== room.name) {
+      const existingName = await Room.findOne({ name: name.trim(), _id: { $ne: room._id } });
+      if (existingName) return res.status(409).json({ error: 'room name already taken' });
+      room.name = name.trim();
+    }
     if (ROOM_TYPES.includes(type)) room.type = type;
 
     if (room.type === 'ephemeral') {
@@ -265,6 +269,10 @@ router.get('/:roomId/pending-requests', async (req, res) => {
 
 router.post('/:roomId/pending-requests/:requestId/grant', async (req, res) => {
   try {
+    const requestId = String(req.params.requestId || '');
+    if (!mongoose.Types.ObjectId.isValid(requestId)) {
+      return res.status(400).json({ error: 'Invalid requestId' });
+    }
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
@@ -273,13 +281,41 @@ router.post('/:roomId/pending-requests/:requestId/grant', async (req, res) => {
       return res.status(403).json({ error: 'only admins can grant requests' });
     }
 
-    const requestIndex = room.pendingRequests.findIndex((r) => r.user.toString() === req.params.requestId);
+    const requestIndex = room.pendingRequests.findIndex((r) => r.user.toString() === requestId);
     if (requestIndex === -1) return res.status(404).json({ error: 'request not found' });
 
     const userId = room.pendingRequests[requestIndex].user.toString();
+    const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === userId);
+    if (isBanned) {
+      room.pendingRequests.splice(requestIndex, 1);
+      await room.save();
+      return res.status(403).json({ error: 'cannot grant request for a banned user' });
+    }
+
     room.pendingRequests.splice(requestIndex, 1);
-    room.members.push({ user: userId, role: 'member', joinedAt: new Date(), muted: false });
+    if (!findMember(room, userId)) {
+      room.members.push({ user: userId, role: 'member', joinedAt: new Date(), muted: false });
+    }
     await room.save();
+
+    const io = getIO();
+    if (io) {
+      const targetUser = await User.findById(userId).select('username').lean();
+      io.to(req.params.roomId).emit('room:request-granted', {
+        roomId: req.params.roomId,
+        userId,
+        username: targetUser?.username || 'User',
+      });
+      io.to(`user:${userId}`).emit('room:request-granted', {
+        roomId: req.params.roomId,
+        userId,
+        username: targetUser?.username || 'User',
+      });
+      io.to(`user:${userId}`).emit('room:auto-join', {
+        roomId: req.params.roomId,
+        room: room.toSummary(),
+      });
+    }
 
     res.json({ ok: true, userId });
   } catch (err) {
@@ -342,18 +378,32 @@ router.post('/:roomId/leave', async (req, res) => {
   try {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
+    if (room.isDM) {
+      return res.status(400).json({ error: 'cannot leave a direct message conversation' });
+    }
 
     const memberIdx = room.members.findIndex((m) => m.user.toString() === req.user.id);
     if (memberIdx === -1) return res.status(400).json({ error: 'not a member of this room' });
+
+    const leavingMember = room.members[memberIdx];
+    const hasOtherOwners = room.members.some(
+      (m, idx) => idx !== memberIdx && m.role === 'owner',
+    );
+    if (leavingMember.role === 'owner' && !hasOtherOwners && room.members.length > 1) {
+      return res.status(400).json({ error: 'transfer ownership to another member before leaving' });
+    }
 
     room.members.splice(memberIdx, 1);
     room.encryptedKeys.pull({ user: req.user.id });
     await room.save();
 
-    getIO()?.to(req.params.roomId).emit('room:user-left', {
-      roomId: req.params.roomId,
-      userId: req.user.id,
-    });
+    const io = getIO();
+    if (io) {
+      io.to(req.params.roomId).emit('room:user-left', {
+        roomId: req.params.roomId,
+        userId: req.user.id,
+      });
+    }
 
     res.json({ ok: true, roomId: req.params.roomId });
   } catch (err) {
@@ -392,8 +442,12 @@ router.put('/:roomId/disappearing-timer', async (req, res) => {
 
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
-    if (!findMember(room, req.user.id)) {
+    const member = findMember(room, req.user.id);
+    if (!member) {
       return res.status(403).json({ error: 'must be a member to change disappearing messages timer' });
+    }
+    if (!room.isDM && !isAdminRole(member.role)) {
+      return res.status(403).json({ error: 'only channel admins can change disappearing messages timer' });
     }
 
     room.disappearingTimer = disappearingTimer;
@@ -423,6 +477,11 @@ router.post('/create-group', async (req, res) => {
       : [];
     const uniqueMembers = Array.from(new Set([req.user.id, ...validParticipants]));
 
+    const existing = await Room.findOne({ name: name.trim() });
+    if (existing) {
+      return res.status(409).json({ error: 'A group or channel with this name already exists' });
+    }
+
     const groupRoom = await Room.create({
       name: name.trim(),
       createdBy: req.user.id,
@@ -450,11 +509,18 @@ router.put('/:roomId/group-info', async (req, res) => {
     const { groupIcon, groupDescription, name } = req.body || {};
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
-    if (!findMember(room, req.user.id)) {
-      return res.status(403).json({ error: 'must be a group member' });
+    if (room.isDM) return res.status(400).json({ error: 'cannot edit group info on a direct message' });
+
+    const member = findMember(room, req.user.id);
+    if (!isAdminRole(member?.role)) {
+      return res.status(403).json({ error: 'only group admins can update group info' });
     }
 
-    if (name && name.trim()) room.name = name.trim();
+    if (name && name.trim() && name.trim() !== room.name) {
+      const duplicate = await Room.findOne({ name: name.trim(), _id: { $ne: room._id } });
+      if (duplicate) return res.status(409).json({ error: 'group name already taken' });
+      room.name = name.trim();
+    }
     if (groupIcon !== undefined) room.groupIcon = groupIcon;
     if (groupDescription !== undefined) room.groupDescription = String(groupDescription).slice(0, 500);
 
@@ -541,6 +607,10 @@ router.post('/join/:inviteCode', async (req, res) => {
     const room = await Room.findOne({ inviteCode: req.params.inviteCode });
     if (!room) return res.status(404).json({ error: 'invalid or expired invite code' });
 
+    if (room.expiresAt && room.expiresAt <= new Date()) {
+      return res.status(410).json({ error: 'this room has expired' });
+    }
+
     const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === req.user.id);
     if (isBanned) return res.status(403).json({ error: 'you are banned from this room' });
 
@@ -548,6 +618,7 @@ router.post('/join/:inviteCode', async (req, res) => {
       return res.json({ room: room.toClient(), alreadyMember: true });
     }
 
+    room.pendingRequests.pull({ user: req.user.id });
     room.members.push({
       user: req.user.id,
       role: 'member',

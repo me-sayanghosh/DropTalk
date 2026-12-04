@@ -269,6 +269,12 @@ export function registerMessageHandlers(
       msg.deleted = true;
       msg.deletedBy = new mongoose.Types.ObjectId(socket.user.id);
       msg.text = '';
+      msg.attachments.splice(0);
+      msg.location = undefined;
+      msg.caption = '';
+      msg.isVoiceNote = false;
+      msg.voiceDuration = 0;
+      msg.voiceWaveform = [];
       await msg.save();
 
       cacheService.delete(`msgs:${roomId}:*`);

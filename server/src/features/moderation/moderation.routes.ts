@@ -11,6 +11,27 @@ import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 const router = Router();
 router.use(requireAuth);
 
+router.param('roomId', (_req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ error: 'Invalid roomId' });
+  }
+  next();
+});
+
+router.param('userId', (_req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ error: 'Invalid userId' });
+  }
+  next();
+});
+
+router.param('messageId', (_req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ error: 'Invalid messageId' });
+  }
+  next();
+});
+
 interface RoomMemberRef {
   user: { toString(): string };
   role: string;
@@ -104,6 +125,9 @@ router.post('/:roomId/members/:userId/role', requireRole('owner'), async (req, r
     const { role } = req.body || {};
     const room = req.room;
 
+    if (userId === req.user.id) {
+      return res.status(400).json({ error: 'cannot change your own role' });
+    }
     if (!['moderator', 'member'].includes(role)) {
       return res.status(400).json({ error: 'role must be moderator or member' });
     }
@@ -138,6 +162,12 @@ router.delete('/:roomId/messages/:messageId', requireAtLeastRole('member'), asyn
     message.deleted = true;
     message.deletedBy = new mongoose.Types.ObjectId(req.user.id);
     message.text = '';
+    message.attachments.splice(0);
+    message.location = undefined;
+    message.caption = '';
+    message.isVoiceNote = false;
+    message.voiceDuration = 0;
+    message.voiceWaveform = [];
     await message.save();
 
     cacheService.delete(`msgs:${roomId}:*`);
@@ -196,6 +226,14 @@ router.post('/:roomId/ban/:userId', requireAtLeastRole('moderator'), async (req,
     const room = req.room;
 
     if (userId === req.user.id) return res.status(400).json({ error: 'cannot ban yourself' });
+
+    const target = room.members.find((m: RoomMemberRef) => m.user.toString() === userId);
+    if (target?.role === 'owner') {
+      return res.status(403).json({ error: 'cannot ban the room owner' });
+    }
+    if (req.roomMember.role === 'moderator' && target?.role === 'moderator') {
+      return res.status(403).json({ error: 'moderators cannot ban other moderators' });
+    }
 
     const alreadyBanned = (room.bannedUsers || []).some((b: RoomBanRef) => b.user.toString() === userId);
     if (alreadyBanned) return res.status(400).json({ error: 'already banned' });

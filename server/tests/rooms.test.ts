@@ -218,4 +218,32 @@ describe('Rooms API', () => {
     const badIdRes = await request('GET', '/api/rooms/not-an-object-id', ownerToken);
     expect(badIdRes.status).toBe(400);
   });
+
+  test('Regular members cannot modify group info or disappearing timer and sole owner cannot abandon room', async () => {
+    const ownerToken = makeToken(ownerUser);
+    const memberToken = makeToken(memberUser);
+
+    const room = await Room.create({
+      name: 'admin-guarded',
+      createdBy: ownerUser._id,
+      type: 'private',
+      members: [
+        { user: ownerUser._id, role: 'owner', joinedAt: new Date(), muted: false },
+        { user: memberUser._id, role: 'member', joinedAt: new Date(), muted: false },
+      ],
+    });
+
+    const timerRes = await request('PUT', `/api/rooms/${room._id}/disappearing-timer`, memberToken, {
+      disappearingTimer: '24h',
+    });
+    expect(timerRes.status).toBe(403);
+
+    const infoRes = await request('PUT', `/api/rooms/${room._id}/group-info`, memberToken, {
+      groupDescription: 'Hijacked',
+    });
+    expect(infoRes.status).toBe(403);
+
+    const ownerLeave = await request('POST', `/api/rooms/${room._id}/leave`, ownerToken);
+    expect(ownerLeave.status).toBe(400);
+  });
 });
