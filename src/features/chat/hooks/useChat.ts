@@ -914,7 +914,6 @@ export default function useChat() {
     }
 
     setMessages((prev) => [...prev, optimisticMsg]);
-    cacheManager.appendRoomMessage(currentRoom.id, optimisticMsg);
 
     if (text && textToSend !== text) {
       setDecryptedMessages((prev) => ({ ...prev, [tempId]: text }));

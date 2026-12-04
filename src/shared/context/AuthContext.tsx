@@ -2,8 +2,10 @@
 
 import React, { createContext, useContext, useEffect, useState, useCallback, useMemo, ReactNode } from 'react';
 import { connectSocket, disconnectSocket } from '../utils/socket';
-import { api, getAccessToken, setTokens, clearTokens } from '../utils/api';
+import { api, getAccessToken, getRefreshToken, setTokens, clearTokens } from '../utils/api';
 import { clearAllCryptoKeys } from '../utils/crypto';
+import { cacheManager } from '../utils/cacheManager';
+import { STORAGE_KEYS } from '../utils/constants';
 import { User } from '../../types';
 import BauhausLoadingScreen from '../components/ui/BauhausLoadingScreen';
 
@@ -40,7 +42,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     // Safety fallback: maximum 1.5 seconds loading screen
     const safetyTimer = setTimeout(() => {
-      setBootstrapped(true);
+      if (isSubscribed) setBootstrapped(true);
     }, 1500);
 
     api
@@ -49,9 +51,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .then((data) => {
         if (!isSubscribed) return;
         if (data?.user) {
+          const latestToken = getAccessToken() || token;
           setUser(data.user);
-          setAccessToken(token);
-          connectSocket(token);
+          setAccessToken(latestToken);
+          connectSocket(latestToken);
         }
       })
       .catch((err) => {
@@ -59,6 +62,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (err?.response?.status === 401) {
           clearTokens();
           clearAllCryptoKeys();
+          cacheManager.clearAll();
           if (isSubscribed) {
             setAccessToken(null);
             setUser(null);
@@ -67,12 +71,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       .finally(() => {
         clearTimeout(safetyTimer);
-        setBootstrapped(true);
+        if (isSubscribed) setBootstrapped(true);
       });
 
     return () => {
       isSubscribed = false;
+      clearTimeout(safetyTimer);
     };
+  }, []);
+
+  useEffect(() => {
+    const onHardLogout = () => {
+      cacheManager.clearAll();
+      setAccessToken(null);
+      setUser(null);
+      disconnectSocket();
+    };
+    window.addEventListener('app:hard-logout', onHardLogout);
+    return () => window.removeEventListener('app:hard-logout', onHardLogout);
   }, []);
 
   const login = useCallback(({ accessToken: at, refreshToken: rt, user: u }: LoginParams) => {
@@ -83,8 +99,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
+    const refreshToken = getRefreshToken();
+    const tokenNow = getAccessToken();
+    if (tokenNow || refreshToken) {
+      api.post('/auth/logout', { refreshToken }).catch(() => {});
+    }
     clearTokens();
     clearAllCryptoKeys();
+    cacheManager.clearAll();
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem(STORAGE_KEYS.OFFLINE_QUEUE);
+      localStorage.removeItem(STORAGE_KEYS.LAST_SEEN);
+    }
     setAccessToken(null);
     setUser(null);
     disconnectSocket();

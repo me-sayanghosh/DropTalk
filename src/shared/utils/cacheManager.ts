@@ -120,7 +120,8 @@ export const cacheManager = {
    */
   setRoomMessages(roomId: string, messages: Message[], ttlMs: number = MESSAGES_TTL_MS): void {
     if (!roomId || !Array.isArray(messages)) return;
-    const sliced = messages.slice(-50);
+    const confirmed = messages.filter((m) => m && !m.id?.startsWith('temp-'));
+    const sliced = confirmed.slice(-50);
     const expiresAt = Date.now() + ttlMs;
     const entry: CacheEntry<Message[]> = { data: sliced, expiresAt };
 
@@ -139,6 +140,7 @@ export const cacheManager = {
    * Append a single new message to room cache
    */
   appendRoomMessage(roomId: string, newMsg: Message): void {
+    if (!newMsg || newMsg.id?.startsWith('temp-')) return;
     const existing = this.getRoomMessages(roomId) || [];
     if (existing.some((m) => m.id === newMsg.id)) return;
     const updated = [...existing, newMsg];

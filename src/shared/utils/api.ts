@@ -1,5 +1,6 @@
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
 import { API_BASE, STORAGE_KEYS } from './constants';
+import { cacheManager } from './cacheManager';
 
 export const api = axios.create({ baseURL: API_BASE, timeout: 15000 });
 
@@ -17,6 +18,7 @@ let inFlightRefreshPromise: Promise<{ accessToken: string; refreshToken: string 
 
 function hardLogout() {
   if (typeof window !== 'undefined') {
+    cacheManager.clearAll();
     localStorage.removeItem(STORAGE_KEYS.ACCESS_TOKEN);
     localStorage.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
     localStorage.removeItem(STORAGE_KEYS.OFFLINE_QUEUE);
