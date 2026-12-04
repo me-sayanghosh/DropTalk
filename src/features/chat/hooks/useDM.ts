@@ -3,7 +3,7 @@ import { useAuth } from '../../../shared/context/AuthContext';
 import { api } from '../../../shared/utils/api';
 import { getSocket, sendDMMessageHttp, isSocketConnected } from '../../../shared/utils';
 import { cacheManager } from '../../../shared/utils/cacheManager';
-import { Room, Message, Attachment, Reaction, DMConversation } from '../../../types';
+import { Room, Message, Attachment, Reaction } from '../../../types';
 
 function getId(item: { id?: string; _id?: string } | null | undefined): string {
   return (item?.id || item?._id || '').toString();
@@ -18,7 +18,7 @@ function extractSenderId(sender: Message['sender'], senderId?: string): string {
 export default function useDM() {
   const { user } = useAuth();
   const [conversations, setConversations] = useState<Room[]>(
-    () => (cacheManager.getConversationsCache() as unknown as Room[]) || []
+    () => cacheManager.getConversationsCache() || [],
   );
   const [currentDM, setCurrentDM] = useState<Room | null>(null);
   const [dmMessages, setDmMessages] = useState<Message[]>([]);
@@ -35,7 +35,7 @@ export default function useDM() {
       const { data } = await api.get('/dm/conversations');
       const convos: Room[] = data.conversations || [];
       setConversations(convos);
-      cacheManager.setConversationsCache(convos as unknown as DMConversation[]);
+      cacheManager.setConversationsCache(convos);
 
       convos.forEach((c) => {
         if (c.partner?.id) {

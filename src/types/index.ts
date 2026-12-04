@@ -224,15 +224,7 @@ export interface ReadReceipt {
   timestamp?: number;
 }
 
-export interface DMConversation {
-  id: string;
-  room: Room;
-  partner: User;
-  lastMessage?: Message;
-  unreadCount?: number;
-  status: 'pending' | 'accepted';
-  isInitiator: boolean;
-}
+export type DMConversation = Room;
 
 export interface StatusViewer {
   user: User | string;

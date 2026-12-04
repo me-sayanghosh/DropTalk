@@ -16,10 +16,10 @@ api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
 let isRefreshing = false;
 let failedQueue: Array<{
   resolve: (value?: string | PromiseLike<string>) => void;
-  reject: (reason?: any) => void;
+  reject: (reason?: unknown) => void;
 }> = [];
 
-function processQueue(error: any, token: string | null = null) {
+function processQueue(error: unknown, token: string | null = null) {
   failedQueue.forEach((prom) => {
     if (error) prom.reject(error);
     else prom.resolve(token || undefined);
@@ -89,13 +89,7 @@ api.interceptors.response.use(
         processQueue(null, data.accessToken);
         originalRequest.headers.Authorization = `Bearer ${data.accessToken}`;
         return api(originalRequest);
-      } catch (refreshError: any) {
-        const refreshErrMsg = refreshError.response?.data?.error || '';
-        if (refreshErrMsg.includes('reuse detected')) {
-          processQueue(refreshError, null);
-          hardLogout();
-          return Promise.reject(refreshError);
-        }
+      } catch (refreshError: unknown) {
         processQueue(refreshError, null);
         hardLogout();
         return Promise.reject(refreshError);

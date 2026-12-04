@@ -1,6 +1,23 @@
 import { io, Socket } from 'socket.io-client';
 import { SERVER_URL, STORAGE_KEYS } from './constants';
 import { api, getRefreshToken, setTokens } from './api';
+import type { Message } from '../../types';
+
+interface SocketAckResponse<T = Message> {
+  ok?: boolean;
+  error?: string;
+  message?: T;
+}
+
+interface OutgoingMessagePayload {
+  roomId?: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+interface SocketAuthData {
+  token?: string;
+}
 
 let socket: Socket | null = null;
 const reconnectCallbacks = new Set<() => void>();
@@ -25,7 +42,7 @@ export function onSocketChange(callback: (sock: Socket | null) => void): () => v
 
 interface OfflineQueueItem {
   event: string;
-  data: any;
+  data: OutgoingMessagePayload;
   timestamp: number;
 }
 
@@ -43,7 +60,7 @@ function setOfflineQueue(queue: OfflineQueueItem[]): void {
   localStorage.setItem(STORAGE_KEYS.OFFLINE_QUEUE, JSON.stringify(queue));
 }
 
-function enqueueOffline(event: string, data: any): void {
+function enqueueOffline(event: string, data: OutgoingMessagePayload): void {
   const queue = getOfflineQueue();
   queue.push({ event, data, timestamp: Date.now() });
   setOfflineQueue(queue);
@@ -63,19 +80,18 @@ async function flushOfflineQueue(): Promise<void> {
 
   for (const item of sorted) {
     if (socket && socket.connected) {
-      socket.emit(item.event, item.data, (resp: any) => {
+      socket.emit(item.event, item.data, (resp: SocketAckResponse) => {
         if (!resp?.ok) console.warn('offline queue send failed:', item.event, resp?.error);
       });
     } else if (item.event === 'message:send' && item.data?.roomId) {
-      // Drain via HTTP when socket is not available
       httpPromises.push(
         api
           .post(`/rooms/${item.data.roomId}/messages`, item.data)
           .then(() => undefined)
-          .catch((err) => {
-            console.warn('HTTP offline queue flush failed:', err.message);
+          .catch((err: unknown) => {
+            console.warn('HTTP offline queue flush failed:', err instanceof Error ? err.message : err);
             remaining.push(item);
-          })
+          }),
       );
     } else {
       remaining.push(item);
@@ -88,107 +104,69 @@ async function flushOfflineQueue(): Promise<void> {
   setOfflineQueue(remaining);
 }
 
-export function sendOffline(event: string, data: any): void {
+export function sendOffline(event: string, data: OutgoingMessagePayload): void {
   if (socket && socket.connected) {
-    socket.emit(event, data, (resp: any) => {
+    socket.emit(event, data, (resp: SocketAckResponse) => {
       if (!resp?.ok) {
         console.warn('send failed, queuing offline:', event, resp?.error);
         enqueueOffline(event, data);
       }
     });
   } else if (event === 'message:send' && data?.roomId) {
-    // Send via HTTP REST fallback instead of silently stalling in queue
-    api
-      .post(`/rooms/${data.roomId}/messages`, data)
-      .catch((err) => {
-        console.warn('HTTP fallback send failed, queuing offline:', err.message);
-        enqueueOffline(event, data);
-      });
+    api.post(`/rooms/${data.roomId}/messages`, data).catch((err: unknown) => {
+      console.warn('HTTP fallback send failed, queuing offline:', err instanceof Error ? err.message : err);
+      enqueueOffline(event, data);
+    });
   } else {
     enqueueOffline(event, data);
   }
 }
 
-/**
- * Dual-transport sender for Room messages:
- * Tries Socket.IO first with 2.5s timeout, falls back to HTTP REST API.
- */
-export async function sendRoomMessage(payload: any): Promise<any> {
+async function sendWithHttpFallback<T = Message>(
+  httpEndpoint: string,
+  httpBody: OutgoingMessagePayload,
+  socketPayload: OutgoingMessagePayload,
+): Promise<T> {
+  const postViaHttp = async () => {
+    const res = await api.post<{ message?: T } & T>(httpEndpoint, httpBody);
+    return res.data?.message || (res.data as T);
+  };
+
   const currentSocket = getSocket();
   if (currentSocket && currentSocket.connected) {
-    return new Promise((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       let settled = false;
       const timeout = setTimeout(() => {
         if (!settled) {
           settled = true;
-          api
-            .post(`/rooms/${payload.roomId}/messages`, payload)
-            .then((res) => resolve(res.data?.message || res.data))
-            .catch(reject);
+          postViaHttp().then(resolve).catch(reject);
         }
       }, 2500);
 
-      currentSocket.emit('message:send', payload, (resp: any) => {
+      currentSocket.emit('message:send', socketPayload, (resp: SocketAckResponse<T>) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
-        if (resp?.ok && resp?.message) {
+        if (resp?.ok && resp.message) {
           resolve(resp.message);
         } else if (resp?.error) {
           reject(new Error(resp.error));
         } else {
-          api
-            .post(`/rooms/${payload.roomId}/messages`, payload)
-            .then((res) => resolve(res.data?.message || res.data))
-            .catch(reject);
+          postViaHttp().then(resolve).catch(reject);
         }
       });
     });
   }
 
-  const res = await api.post(`/rooms/${payload.roomId}/messages`, payload);
-  return res.data?.message || res.data;
+  return postViaHttp();
 }
 
-/**
- * Dual-transport sender for Direct Messages:
- * Tries Socket.IO first with 2.5s timeout, falls back to HTTP REST API.
- */
-export async function sendDMMessageHttp(roomId: string, payload: any): Promise<any> {
-  const currentSocket = getSocket();
-  if (currentSocket && currentSocket.connected) {
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const timeout = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          api
-            .post(`/dm/${roomId}/messages`, payload)
-            .then((res) => resolve(res.data?.message || res.data))
-            .catch(reject);
-        }
-      }, 2500);
+export async function sendRoomMessage(payload: OutgoingMessagePayload): Promise<Message> {
+  return sendWithHttpFallback<Message>(`/rooms/${payload.roomId}/messages`, payload, payload);
+}
 
-      currentSocket.emit('message:send', { roomId, ...payload }, (resp: any) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        if (resp?.ok && resp?.message) {
-          resolve(resp.message);
-        } else if (resp?.error) {
-          reject(new Error(resp.error));
-        } else {
-          api
-            .post(`/dm/${roomId}/messages`, payload)
-            .then((res) => resolve(res.data?.message || res.data))
-            .catch(reject);
-        }
-      });
-    });
-  }
-
-  const res = await api.post(`/dm/${roomId}/messages`, payload);
-  return res.data?.message || res.data;
+export async function sendDMMessageHttp(roomId: string, payload: OutgoingMessagePayload): Promise<Message> {
+  return sendWithHttpFallback<Message>(`/dm/${roomId}/messages`, payload, { roomId, ...payload });
 }
 
 function getLastSeenMap(): Record<string, string> {
@@ -225,7 +203,7 @@ export function onReconnect(callback: () => void): () => void {
 export function connectSocket(accessToken: string): Socket | null {
   if (typeof window === 'undefined') return null;
 
-  if (socket && (socket.auth as any)?.token === accessToken) {
+  if (socket && (socket.auth as SocketAuthData | undefined)?.token === accessToken) {
     if (socket.connected || socket.active) return socket;
   }
   if (socket) {
@@ -263,9 +241,8 @@ export function connectSocket(accessToken: string): Socket | null {
         const { data } = await api.post('/auth/refresh', { refreshToken });
         if (data.error && data.error.includes('reuse detected')) return;
         setTokens(data.accessToken, data.refreshToken);
-        // Force a full disconnect+reconnect with the fresh token
         if (socket) {
-          (socket.auth as any).token = data.accessToken;
+          (socket.auth as SocketAuthData).token = data.accessToken;
           socket.disconnect().connect();
         }
       } catch {
@@ -280,7 +257,7 @@ export function connectSocket(accessToken: string): Socket | null {
 
 export function updateSocketToken(newToken: string): void {
   if (!socket) return;
-  (socket.auth as any).token = newToken;
+  (socket.auth as SocketAuthData).token = newToken;
   if (!socket.connected) {
     socket.connect();
   }
