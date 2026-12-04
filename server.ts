@@ -6,7 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import { rm } from 'fs/promises';
 
-import { connectDB } from './server/src/shared/config/db';
+import { connectDB, closeDB } from './server/src/shared/config/db';
 import { createApp } from './server/src/createApp';
 import { attachSocket } from './server/src/shared/socket/index';
 import { reconcilePresence } from './server/src/features/presence/presence.service';
@@ -15,6 +15,7 @@ dns.setServers(['1.1.1.1', '8.8.8.8']);
 
 process.on('uncaughtException', (err) => {
   console.error('[fatal] uncaught exception:', err);
+  process.exit(1);
 });
 process.on('unhandledRejection', (reason) => {
   console.error('[fatal] unhandled rejection:', reason);
@@ -100,23 +101,46 @@ server.on('error', (err: NodeJS.ErrnoException) => {
   process.exit(1);
 });
 
+let reconcileTimer: NodeJS.Timeout | null = null;
+let shuttingDown = false;
+
 server.listen(PORT, () => {
   console.log(`> DropTalk unified server listening at http://${hostname}:${PORT}`);
-  setInterval(() => {
+  reconcileTimer = setInterval(() => {
     reconcilePresence().catch((err) => console.error('[reconcile] error:', err.message));
   }, 90000);
 });
 
-const gracefulShutdown = (signal) => {
+const gracefulShutdown = async (signal: string) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`[server] ${signal} received, shutting down...`);
-  server.close(async () => {
-    await closeSocket();
-    process.exit(0);
-  });
-  setTimeout(() => {
+
+  if (reconcileTimer) {
+    clearInterval(reconcileTimer);
+    reconcileTimer = null;
+  }
+
+  const forceTimer = setTimeout(() => {
     console.error('[server] forced shutdown after timeout');
     process.exit(1);
   }, 10000);
+  forceTimer.unref();
+
+  try {
+    await closeSocket();
+    server.closeIdleConnections?.();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+    await closeDB();
+    clearTimeout(forceTimer);
+    process.exit(0);
+  } catch (err) {
+    console.error('[server] shutdown error:', (err as Error)?.message || err);
+    process.exit(1);
+  }
 };
 
 process.once('SIGINT', () => gracefulShutdown('SIGINT'));

@@ -47,30 +47,36 @@ export async function connectDB(uri?: string): Promise<typeof mongoose> {
       }
       throw new Error('No MongoDB URI provided');
     } catch (err: unknown) {
-      cachedConnectionPromise = null;
       console.warn(`[db] could not connect to ${maskMongoUri(targetUri)}: ${getErrorMessage(err)}`);
 
       // Fail fast in production/serverless so callers receive the real connection error
       if (isServerlessOrProd) {
+        cachedConnectionPromise = null;
         throw err;
       }
 
       console.warn('[db] falling back to in-memory MongoDB (mongodb-memory-server)...');
       try {
-        const pkg = 'mongodb-memory-server';
-        const { MongoMemoryServer } = await import(/* webpackIgnore: true */ pkg);
-        const instance: MemoryServerHandle = await MongoMemoryServer.create();
-        memoryServer = instance;
-        const memUri = instance.getUri();
+        if (!memoryServer) {
+          const pkg = 'mongodb-memory-server';
+          const { MongoMemoryServer } = await import(/* webpackIgnore: true */ pkg);
+          memoryServer = await MongoMemoryServer.create();
+        }
+        const memUri = memoryServer.getUri();
         await mongoose.connect(memUri, { bufferCommands: false });
         console.log(`[db] connected to in-memory MongoDB at ${memUri}`);
         return mongoose;
       } catch (fallbackErr: unknown) {
+        cachedConnectionPromise = null;
         console.error('[db] in-memory fallback also failed:', getErrorMessage(fallbackErr));
         throw err;
       }
     }
-  })();
+  })().finally(() => {
+    if (mongoose.connection.readyState !== 1) {
+      cachedConnectionPromise = null;
+    }
+  });
 
   return cachedConnectionPromise;
 }

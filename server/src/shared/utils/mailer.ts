@@ -1,11 +1,10 @@
 import nodemailer, { type Transporter } from 'nodemailer';
 
 let transporter: Transporter | null = null;
+let transporterPromise: Promise<Transporter> | null = null;
 const isDev = process.env.NODE_ENV !== 'production';
 
-async function getTransporter(): Promise<Transporter> {
-  if (transporter) return transporter;
-
+async function initTransporter(): Promise<Transporter> {
   const host = process.env.SMTP_HOST;
   const port = process.env.SMTP_PORT ? parseInt(process.env.SMTP_PORT, 10) : 587;
   const user = process.env.SMTP_USER || process.env.EMAIL_USER;
@@ -42,10 +41,19 @@ async function getTransporter(): Promise<Transporter> {
     }
     return transporter;
   } catch (err: unknown) {
+    transporterPromise = null;
     const msg = err instanceof Error ? err.message : String(err);
     console.error('[Mailer] Failed to create test account:', msg);
     throw err;
   }
+}
+
+async function getTransporter(): Promise<Transporter> {
+  if (transporter) return transporter;
+  if (!transporterPromise) {
+    transporterPromise = initTransporter();
+  }
+  return transporterPromise;
 }
 
 export async function sendOtpEmail(toEmail: string, otpCode: string) {
