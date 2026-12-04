@@ -1,20 +1,32 @@
 import crypto from 'crypto';
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import mongoose from 'mongoose';
 import { Room } from './room.model';
+import { User } from '../auth/user.model';
 import { requireAuth } from '../../shared/middleware/auth';
 import { DEFAULT_ROOMS, ROOM_TYPES } from '../../shared/utils/constants';
 import { Message } from '../messages/message.model';
 import { getIO } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
+import { getErrorMessage } from '../../shared/utils/helpers';
 
 const router = Router();
-
 router.use(requireAuth);
+
+function findMember(room: { members: Array<{ user: { toString(): string }; role: string }> }, userId: string) {
+  return room.members.find((m) => m.user.toString() === userId);
+}
+
+function isAdminRole(role?: string) {
+  return role === 'owner' || role === 'moderator';
+}
+
+function handleError(res: Response, err: unknown) {
+  return res.status(500).json({ error: getErrorMessage(err) });
+}
 
 router.get('/', async (req, res) => {
   try {
-    // Exclude DM rooms from the main channel list — they belong in the DM panel
     let rooms = await Room.find({ isDM: { $ne: true } }).sort({ createdAt: 1 });
     if (rooms.length === 0 && req.user?.id) {
       for (const d of DEFAULT_ROOMS) {
@@ -28,39 +40,35 @@ router.get('/', async (req, res) => {
       rooms = await Room.find({ isDM: { $ne: true } }).sort({ createdAt: 1 });
     }
 
-    const membershipIds = new Set();
-    const pendingIds = new Set();
-    const memberCounts = {};
+    const membershipIds = new Set<string>();
+    const pendingIds = new Set<string>();
 
     for (const r of rooms) {
-      if (r.members.some((m) => m.user.toString() === req.user.id)) {
-        membershipIds.add(r._id.toString());
-      }
+      if (findMember(r, req.user.id)) membershipIds.add(r._id.toString());
       if (r.pendingRequests.some((pr) => pr.user.toString() === req.user.id)) {
         pendingIds.add(r._id.toString());
       }
-      memberCounts[r._id.toString()] = r.members.length;
     }
 
     const enrichedRooms = await Promise.all(
       rooms.map(async (r) => {
         const lastMsg = await Message.findOne({ room: r._id, deleted: { $ne: true } })
           .sort({ createdAt: -1 })
-          .populate('sender', 'username')
+          .populate<{ sender: { username?: string } | null }>('sender', 'username')
           .lean();
 
         return {
           ...r.toSummary(),
-          membersCount: memberCounts[r._id.toString()] || 0,
+          membersCount: r.members.length,
           lastMessage: lastMsg
             ? {
                 text: lastMsg.text || (lastMsg.attachments?.length ? 'Sent an attachment' : ''),
-                senderUsername: (lastMsg.sender as any)?.username || 'User',
+                senderUsername: lastMsg.sender?.username || 'User',
                 createdAt: lastMsg.createdAt,
               }
             : null,
         };
-      })
+      }),
     );
 
     res.json({
@@ -69,7 +77,7 @@ router.get('/', async (req, res) => {
       pending: [...pendingIds],
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    handleError(res, err);
   }
 });
 
@@ -79,33 +87,31 @@ router.post('/', async (req, res) => {
     if (!name || !name.trim()) return res.status(400).json({ error: 'name required' });
 
     const roomType = ROOM_TYPES.includes(type) ? type : 'public';
-
     const existing = await Room.findOne({ name: name.trim() });
     if (existing) return res.status(200).json({ room: existing.toSummary() });
 
-    const memberEntry = {
-      user: req.user.id,
-      role: 'owner',
-      joinedAt: new Date(),
-      muted: false,
-    };
+    const expiresAt =
+      roomType === 'ephemeral'
+        ? new Date(
+            Date.now() +
+              (typeof inactivityMinutes === 'number' && inactivityMinutes > 0
+                ? inactivityMinutes
+                : 60) *
+                60 *
+                1000,
+          )
+        : undefined;
 
-    const doc = {
+    const room = await Room.create({
       name: name.trim(),
       createdBy: req.user.id,
       type: roomType,
-      members: [memberEntry],
-    };
-
-    if (roomType === 'ephemeral') {
-      const minutes = typeof inactivityMinutes === 'number' && inactivityMinutes > 0 ? inactivityMinutes : 60;
-      (doc as any).expiresAt = new Date(Date.now() + minutes * 60 * 1000);
-    }
-
-    const room = await Room.create(doc);
+      members: [{ user: req.user.id, role: 'owner', joinedAt: new Date(), muted: false }],
+      ...(expiresAt ? { expiresAt } : {}),
+    });
     res.status(201).json({ room: room.toSummary() });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    handleError(res, err);
   }
 });
 
@@ -113,13 +119,12 @@ router.get('/:roomId', async (req, res) => {
   try {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
-    if (room.type === 'private') {
-      const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-      if (!isMember) return res.status(403).json({ error: 'not a member of this private room' });
+    if (room.type === 'private' && !findMember(room, req.user.id)) {
+      return res.status(403).json({ error: 'not a member of this private room' });
     }
     res.json({ room: room.toClient() });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    handleError(res, err);
   }
 });
 
@@ -128,7 +133,7 @@ router.put('/:roomId', async (req, res) => {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
+    const member = findMember(room, req.user.id);
     if (!member || member.role !== 'owner') {
       return res.status(403).json({ error: 'only the room owner can update settings' });
     }
@@ -147,7 +152,7 @@ router.put('/:roomId', async (req, res) => {
     await room.save();
     res.json({ room: room.toClient() });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    handleError(res, err);
   }
 });
 
@@ -159,9 +164,7 @@ router.post('/:roomId/request-join', async (req, res) => {
 
     const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === req.user.id);
     if (isBanned) return res.status(403).json({ error: 'you are banned from this room' });
-
-    const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-    if (isMember) return res.status(400).json({ error: 'already a member' });
+    if (findMember(room, req.user.id)) return res.status(400).json({ error: 'already a member' });
 
     const alreadyRequested = room.pendingRequests.some((r) => r.user.toString() === req.user.id);
     if (alreadyRequested) return res.status(400).json({ error: 'request already pending' });
@@ -171,7 +174,7 @@ router.post('/:roomId/request-join', async (req, res) => {
 
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    handleError(res, err);
   }
 });
 
@@ -180,25 +183,26 @@ router.get('/:roomId/pending-requests', async (req, res) => {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
-    if (!member || (member.role !== 'owner' && member.role !== 'moderator')) {
+    const member = findMember(room, req.user.id);
+    if (!isAdminRole(member?.role)) {
       return res.status(403).json({ error: 'only admins can view pending requests' });
     }
 
-    const requests = [];
-    for (const r of room.pendingRequests) {
-      const { User } = await import('../auth/user.model');
-      const user = await User.findById(r.user).select('username').lean();
-      requests.push({
-        user: r.user.toString(),
-        username: user?.username || 'unknown',
-        requestedAt: r.requestedAt,
-      });
-    }
+    const requesterIds = room.pendingRequests.map((r) => r.user);
+    const users = requesterIds.length
+      ? await User.find({ _id: { $in: requesterIds } }).select('username').lean()
+      : [];
+    const usernameMap = new Map(users.map((u) => [u._id.toString(), u.username]));
+
+    const requests = room.pendingRequests.map((r) => ({
+      user: r.user.toString(),
+      username: usernameMap.get(r.user.toString()) || 'unknown',
+      requestedAt: r.requestedAt,
+    }));
 
     res.json({ requests });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    handleError(res, err);
   }
 });
 
@@ -207,24 +211,22 @@ router.post('/:roomId/pending-requests/:requestId/grant', async (req, res) => {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
-    if (!member || (member.role !== 'owner' && member.role !== 'moderator')) {
+    const member = findMember(room, req.user.id);
+    if (!isAdminRole(member?.role)) {
       return res.status(403).json({ error: 'only admins can grant requests' });
     }
 
     const requestIndex = room.pendingRequests.findIndex((r) => r.user.toString() === req.params.requestId);
     if (requestIndex === -1) return res.status(404).json({ error: 'request not found' });
 
-    const request = room.pendingRequests[requestIndex];
-    const userId = request.user.toString();
-
+    const userId = room.pendingRequests[requestIndex].user.toString();
     room.pendingRequests.splice(requestIndex, 1);
     room.members.push({ user: userId, role: 'member', joinedAt: new Date(), muted: false });
     await room.save();
 
     res.json({ ok: true, userId });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    handleError(res, err);
   }
 });
 
@@ -233,8 +235,8 @@ router.post('/:roomId/pending-requests/:requestId/deny', async (req, res) => {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
-    if (!member || (member.role !== 'owner' && member.role !== 'moderator')) {
+    const member = findMember(room, req.user.id);
+    if (!isAdminRole(member?.role)) {
       return res.status(403).json({ error: 'only admins can deny requests' });
     }
 
@@ -247,19 +249,18 @@ router.post('/:roomId/pending-requests/:requestId/deny', async (req, res) => {
 
     res.json({ ok: true, userId });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    handleError(res, err);
   }
 });
 
-// PUT /api/rooms/:roomId/settings - Update channel settings (topic, category, slowMode, name)
 router.put('/:roomId/settings', async (req, res) => {
   try {
     const { name, topic, category, slowMode } = req.body || {};
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
-    if (!member || (member.role !== 'owner' && member.role !== 'moderator')) {
+    const member = findMember(room, req.user.id);
+    if (!isAdminRole(member?.role)) {
       return res.status(403).json({ error: 'only owners and moderators can update channel settings' });
     }
 
@@ -276,11 +277,10 @@ router.put('/:roomId/settings', async (req, res) => {
     await room.save();
     res.json({ room: room.toClient() });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    handleError(res, err);
   }
 });
 
-// POST /api/rooms/:roomId/leave - Leave a channel
 router.post('/:roomId/leave', async (req, res) => {
   try {
     const room = await Room.findById(req.params.roomId);
@@ -290,31 +290,27 @@ router.post('/:roomId/leave', async (req, res) => {
     if (memberIdx === -1) return res.status(400).json({ error: 'not a member of this room' });
 
     room.members.splice(memberIdx, 1);
-    room.encryptedKeys = (room.encryptedKeys || []).filter((ek) => ek.user.toString() !== req.user.id) as any;
+    room.encryptedKeys.pull({ user: req.user.id });
     await room.save();
 
-    const io = getIO();
-    if (io) {
-      io.to(req.params.roomId).emit('room:user-left', {
-        roomId: req.params.roomId,
-        userId: req.user.id,
-      });
-    }
+    getIO()?.to(req.params.roomId).emit('room:user-left', {
+      roomId: req.params.roomId,
+      userId: req.user.id,
+    });
 
     res.json({ ok: true, roomId: req.params.roomId });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    handleError(res, err);
   }
 });
 
-// DELETE /api/rooms/:roomId - Delete a channel (owner only)
 router.delete('/:roomId', async (req, res) => {
   try {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
-    const isOwner = (member && member.role === 'owner') || room.createdBy?.toString() === req.user.id;
+    const member = findMember(room, req.user.id);
+    const isOwner = member?.role === 'owner' || room.createdBy?.toString() === req.user.id;
     if (!isOwner) {
       return res.status(403).json({ error: 'only the room owner can delete this channel' });
     }
@@ -323,18 +319,13 @@ router.delete('/:roomId', async (req, res) => {
     await Room.findByIdAndDelete(room._id);
     cacheService.delete(`msgs:${room._id}:*`);
 
-    const io = getIO();
-    if (io) {
-      io.to(req.params.roomId).emit('room:deleted', { roomId: req.params.roomId });
-    }
-
+    getIO()?.to(req.params.roomId).emit('room:deleted', { roomId: req.params.roomId });
     res.json({ ok: true, roomId: req.params.roomId });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    handleError(res, err);
   }
 });
 
-// PUT /api/rooms/:roomId/disappearing-timer - Set disappearing messages timer
 router.put('/:roomId/disappearing-timer', async (req, res) => {
   try {
     const { disappearingTimer } = req.body || {};
@@ -344,31 +335,25 @@ router.put('/:roomId/disappearing-timer', async (req, res) => {
 
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
-
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
-    if (!member) {
+    if (!findMember(room, req.user.id)) {
       return res.status(403).json({ error: 'must be a member to change disappearing messages timer' });
     }
 
     room.disappearingTimer = disappearingTimer;
     await room.save();
 
-    const io = getIO();
-    if (io) {
-      io.to(req.params.roomId).emit('room:disappearing-timer-updated', {
-        roomId: req.params.roomId,
-        disappearingTimer,
-        updatedBy: req.user.id,
-      });
-    }
+    getIO()?.to(req.params.roomId).emit('room:disappearing-timer-updated', {
+      roomId: req.params.roomId,
+      disappearingTimer,
+      updatedBy: req.user.id,
+    });
 
     res.json({ ok: true, roomId: req.params.roomId, disappearingTimer });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    handleError(res, err);
   }
 });
 
-// POST /api/rooms/create-group - Create a multi-contact WhatsApp-style group
 router.post('/create-group', async (req, res) => {
   try {
     const { name, participantIds = [], groupIcon = '', groupDescription = '' } = req.body || {};
@@ -377,18 +362,9 @@ router.post('/create-group', async (req, res) => {
     }
 
     const validParticipants = Array.isArray(participantIds)
-      ? participantIds.filter((id: any) => typeof id === 'string' && mongoose.Types.ObjectId.isValid(id))
+      ? participantIds.filter((id): id is string => typeof id === 'string' && mongoose.Types.ObjectId.isValid(id))
       : [];
     const uniqueMembers = Array.from(new Set([req.user.id, ...validParticipants]));
-
-    const membersList = uniqueMembers.map((uid) => ({
-      user: uid,
-      role: uid === req.user.id ? 'owner' : 'member',
-      joinedAt: new Date(),
-      muted: false,
-    }));
-
-    const inviteCode = crypto.randomBytes(6).toString('hex');
 
     const groupRoom = await Room.create({
       name: name.trim(),
@@ -397,25 +373,27 @@ router.post('/create-group', async (req, res) => {
       isDM: false,
       groupIcon: groupIcon || '',
       groupDescription: groupDescription || '',
-      members: membersList,
-      inviteCode,
+      members: uniqueMembers.map((uid) => ({
+        user: uid,
+        role: uid === req.user.id ? 'owner' : 'member',
+        joinedAt: new Date(),
+        muted: false,
+      })),
+      inviteCode: crypto.randomBytes(6).toString('hex'),
     });
 
     res.status(201).json({ room: groupRoom.toClient() });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    handleError(res, err);
   }
 });
 
-// PUT /api/rooms/:roomId/group-info - Update group icon & description
 router.put('/:roomId/group-info', async (req, res) => {
   try {
     const { groupIcon, groupDescription, name } = req.body || {};
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
-
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
-    if (!member) {
+    if (!findMember(room, req.user.id)) {
       return res.status(403).json({ error: 'must be a group member' });
     }
 
@@ -425,59 +403,51 @@ router.put('/:roomId/group-info', async (req, res) => {
 
     await room.save();
 
-    const io = getIO();
-    if (io) {
-      io.to(req.params.roomId).emit('room:group-info-updated', {
-        roomId: room._id.toString(),
-        name: room.name,
-        groupIcon: room.groupIcon,
-        groupDescription: room.groupDescription,
-      });
-    }
+    getIO()?.to(req.params.roomId).emit('room:group-info-updated', {
+      roomId: room._id.toString(),
+      name: room.name,
+      groupIcon: room.groupIcon,
+      groupDescription: room.groupDescription,
+    });
 
     res.json({ room: room.toClient() });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    handleError(res, err);
   }
 });
 
-// PUT /api/rooms/:roomId/permissions - Toggle onlyAdminsCanMessage
 router.put('/:roomId/permissions', async (req, res) => {
   try {
     const { onlyAdminsCanMessage } = req.body || {};
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
-    if (!member || (member.role !== 'owner' && member.role !== 'moderator')) {
+    const member = findMember(room, req.user.id);
+    if (!isAdminRole(member?.role)) {
       return res.status(403).json({ error: 'only admins can change group permissions' });
     }
 
     room.onlyAdminsCanMessage = !!onlyAdminsCanMessage;
     await room.save();
 
-    const io = getIO();
-    if (io) {
-      io.to(req.params.roomId).emit('room:permissions-updated', {
-        roomId: room._id.toString(),
-        onlyAdminsCanMessage: room.onlyAdminsCanMessage,
-      });
-    }
+    getIO()?.to(req.params.roomId).emit('room:permissions-updated', {
+      roomId: room._id.toString(),
+      onlyAdminsCanMessage: room.onlyAdminsCanMessage,
+    });
 
     res.json({ room: room.toClient() });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    handleError(res, err);
   }
 });
 
-// POST /api/rooms/:roomId/invite-code - Generate or get invite code
 router.post('/:roomId/invite-code', async (req, res) => {
   try {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
-    const member = room.members.find((m) => m.user.toString() === req.user.id);
-    if (!member || (member.role !== 'owner' && member.role !== 'moderator')) {
+    const member = findMember(room, req.user.id);
+    if (!isAdminRole(member?.role)) {
       return res.status(403).json({ error: 'only admins can generate invite links' });
     }
 
@@ -487,12 +457,11 @@ router.post('/:roomId/invite-code', async (req, res) => {
     }
 
     res.json({ inviteCode: room.inviteCode });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    handleError(res, err);
   }
 });
 
-// GET /api/rooms/invite/:inviteCode - Preview group info by invite code
 router.get('/invite/:inviteCode', async (req, res) => {
   try {
     const room = await Room.findOne({ inviteCode: req.params.inviteCode });
@@ -505,12 +474,11 @@ router.get('/invite/:inviteCode', async (req, res) => {
       groupDescription: room.groupDescription,
       membersCount: room.members.length,
     });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    handleError(res, err);
   }
 });
 
-// POST /api/rooms/join/:inviteCode - Join group using invite code
 router.post('/join/:inviteCode', async (req, res) => {
   try {
     const room = await Room.findOne({ inviteCode: req.params.inviteCode });
@@ -519,8 +487,7 @@ router.post('/join/:inviteCode', async (req, res) => {
     const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === req.user.id);
     if (isBanned) return res.status(403).json({ error: 'you are banned from this room' });
 
-    const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-    if (isMember) {
+    if (findMember(room, req.user.id)) {
       return res.json({ room: room.toClient(), alreadyMember: true });
     }
 
@@ -532,17 +499,14 @@ router.post('/join/:inviteCode', async (req, res) => {
     });
     await room.save();
 
-    const io = getIO();
-    if (io) {
-      io.to(room._id.toString()).emit('room:user-joined', {
-        roomId: room._id.toString(),
-        userId: req.user.id,
-      });
-    }
+    getIO()?.to(room._id.toString()).emit('room:user-joined', {
+      roomId: room._id.toString(),
+      userId: req.user.id,
+    });
 
     res.json({ room: room.toClient(), joined: true });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  } catch (err) {
+    handleError(res, err);
   }
 });
 

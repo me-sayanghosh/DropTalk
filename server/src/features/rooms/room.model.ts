@@ -58,16 +58,7 @@ roomSchema.index(
 
 roomSchema.methods.toClient = function () {
   return {
-    id: this._id.toString(),
-    name: this.name,
-    createdBy: this.createdBy.toString(),
-    type: this.type,
-    isDM: !!this.isDM,
-    dmStatus: this.dmStatus || 'accepted',
-    dmInitiator: this.dmInitiator ? this.dmInitiator.toString() : null,
-    topic: this.topic || '',
-    category: this.category || 'General',
-    slowMode: this.slowMode || 0,
+    ...this.toSummary(),
     members: this.members.map((m) => ({
       user: m.user.toString(),
       role: m.role,
@@ -83,13 +74,6 @@ roomSchema.methods.toClient = function () {
       bannedAt: b.bannedAt,
       bannedBy: b.bannedBy ? b.bannedBy.toString() : null,
     })),
-    pinnedMessages: (this.pinnedMessages || []).map((p) => p.toString()),
-    expiresAt: this.expiresAt,
-    disappearingTimer: this.disappearingTimer || 'off',
-    groupIcon: this.groupIcon || '',
-    groupDescription: this.groupDescription || '',
-    onlyAdminsCanMessage: !!this.onlyAdminsCanMessage,
-    inviteCode: this.inviteCode || null,
   };
 };
 

@@ -1,9 +1,41 @@
+import type { Server, Socket } from 'socket.io';
 import { Room } from './room.model';
 import { User } from '../auth/user.model';
 import { setUserCurrentRoom, clearUserCurrentRoom } from '../presence/presence.service';
+import { getErrorMessage } from '../../shared/utils/helpers';
 
-export function registerRoomHandlers(socket, io, { joined }) {
-  socket.on('room:join', async ({ roomId }, ack) => {
+type AckFn = (payload: Record<string, unknown>) => void;
+
+interface RoomMemberEntry {
+  user: { toString(): string };
+  role: string;
+  muted: boolean;
+}
+
+async function fetchPopulatedMembers(members: RoomMemberEntry[]) {
+  const memberDocs = await User.find({ _id: { $in: members.map((m) => m.user) } })
+    .select('username')
+    .lean();
+  const usernameMap = new Map(memberDocs.map((u) => [u._id.toString(), u.username]));
+  return members.map((m) => ({
+    user: m.user.toString(),
+    username: usernameMap.get(m.user.toString()) || 'unknown',
+    role: m.role,
+    muted: m.muted,
+  }));
+}
+
+async function getOnlineUsers(io: Server, roomId: string) {
+  const sockets = await io.in(roomId).fetchSockets();
+  return sockets.map((s) => s.user);
+}
+
+export function registerRoomHandlers(
+  socket: Socket,
+  io: Server,
+  { joined }: { joined: Set<string> },
+) {
+  socket.on('room:join', async ({ roomId }: { roomId: string }, ack?: AckFn) => {
     try {
       if (!roomId) throw new Error('roomId required');
       const room = await Room.findById(roomId);
@@ -13,7 +45,6 @@ export function registerRoomHandlers(socket, io, { joined }) {
       if (isBanned) throw new Error('you are banned from this room');
 
       const existingMember = room.members.find((m) => m.user.toString() === socket.user.id);
-
       if (room.type === 'private' && !existingMember) {
         throw new Error('not a member of this private room');
       }
@@ -38,31 +69,24 @@ export function registerRoomHandlers(socket, io, { joined }) {
 
       await setUserCurrentRoom(socket.user.id, roomId);
       io.emit('presence:update', { userId: socket.user.id, status: 'online', currentRoom: roomId });
-
       socket.to(roomId).emit('room:user-joined', { roomId, user: socket.user });
 
-      const sockets = await io.in(roomId).fetchSockets();
-      const online = sockets.map((s) => s.user);
-      const memberUserIds = room.members.map((m) => m.user);
-      const memberDocs = await User.find({ _id: { $in: memberUserIds } }).select('username').lean();
-      const memberUsernameMap = new Map(memberDocs.map((u) => [u._id.toString(), u.username]));
-      const members = room.members.map((m) => ({
-        user: m.user.toString(),
-        username: memberUsernameMap.get(m.user.toString()) || 'unknown',
-        role: m.role,
-        muted: m.muted,
-      }));
+      const [online, members] = await Promise.all([
+        getOnlineUsers(io, roomId),
+        fetchPopulatedMembers(room.members),
+      ]);
 
       ack?.({ ok: true, online, members, roomType: room.type });
       io.to(roomId).emit('room:online', { roomId, online, members });
     } catch (err) {
-      console.error('[socket] room:join error:', err.message);
-      ack?.({ ok: false, error: err.message });
-      socket.emit('error', { message: err.message });
+      const message = getErrorMessage(err);
+      console.error('[socket] room:join error:', message);
+      ack?.({ ok: false, error: message });
+      socket.emit('error', { message });
     }
   });
 
-  socket.on('room:leave', async ({ roomId }, ack) => {
+  socket.on('room:leave', async ({ roomId }: { roomId: string }, ack?: AckFn) => {
     try {
       socket.leave(roomId);
       joined.delete(roomId);
@@ -70,22 +94,26 @@ export function registerRoomHandlers(socket, io, { joined }) {
       if (joined.size === 0) {
         await clearUserCurrentRoom(socket.user.id);
       }
-      io.emit('presence:update', { userId: socket.user.id, status: 'online', currentRoom: joined.size > 0 ? [...joined][0] : null });
+      io.emit('presence:update', {
+        userId: socket.user.id,
+        status: 'online',
+        currentRoom: joined.size > 0 ? [...joined][0] : null,
+      });
 
       socket.to(roomId).emit('room:user-left', { roomId, userId: socket.user.id });
 
-      const socketsInRoom = await io.in(roomId).fetchSockets();
-      const online = socketsInRoom.map((s) => s.user);
+      const online = await getOnlineUsers(io, roomId);
       io.to(roomId).emit('room:online', { roomId, online });
 
       ack?.({ ok: true });
     } catch (err) {
-      console.error('[socket] room:leave error:', err.message);
-      ack?.({ ok: false, error: err.message });
+      const message = getErrorMessage(err);
+      console.error('[socket] room:leave error:', message);
+      ack?.({ ok: false, error: message });
     }
   });
 
-  socket.on('room:kick', async ({ roomId, userId, ban }, ack) => {
+  socket.on('room:kick', async ({ roomId, userId, ban }: { roomId: string; userId: string; ban?: boolean }, ack?: AckFn) => {
     try {
       const room = await Room.findById(roomId);
       if (!room) throw new Error('room not found');
@@ -109,8 +137,8 @@ export function registerRoomHandlers(socket, io, { joined }) {
         }
       }
 
-      room.members = room.members.filter((m) => m.user.toString() !== userId) as any;
-      room.encryptedKeys = room.encryptedKeys.filter((ek) => ek.user.toString() !== userId) as any;
+      room.members.pull({ user: userId });
+      room.encryptedKeys.pull({ user: userId });
       await room.save();
 
       io.to(roomId).emit('room:user-kicked', { roomId, userId, banned: !!ban });
@@ -122,19 +150,19 @@ export function registerRoomHandlers(socket, io, { joined }) {
         }
       }
 
-      const remaining = await io.in(roomId).fetchSockets();
-      const online = remaining.map((s) => s.user);
+      const online = await getOnlineUsers(io, roomId);
       io.to(roomId).emit('room:online', { roomId, online });
 
       ack?.({ ok: true, banned: !!ban });
     } catch (err) {
-      console.error('[socket] room:kick error:', err.message);
-      ack?.({ ok: false, error: err.message });
-      socket.emit('error', { message: err.message });
+      const message = getErrorMessage(err);
+      console.error('[socket] room:kick error:', message);
+      ack?.({ ok: false, error: message });
+      socket.emit('error', { message });
     }
   });
 
-  socket.on('room:request-join', async ({ roomId }, ack) => {
+  socket.on('room:request-join', async ({ roomId }: { roomId: string }, ack?: AckFn) => {
     try {
       if (!roomId) throw new Error('roomId required');
       const room = await Room.findById(roomId);
@@ -161,12 +189,13 @@ export function registerRoomHandlers(socket, io, { joined }) {
 
       ack?.({ ok: true });
     } catch (err) {
-      console.error('[socket] room:request-join error:', err.message);
-      ack?.({ ok: false, error: err.message });
+      const message = getErrorMessage(err);
+      console.error('[socket] room:request-join error:', message);
+      ack?.({ ok: false, error: message });
     }
   });
 
-  socket.on('room:grant-join', async ({ roomId, userId }, ack) => {
+  socket.on('room:grant-join', async ({ roomId, userId }: { roomId: string; userId: string }, ack?: AckFn) => {
     try {
       if (!roomId || !userId) throw new Error('roomId and userId required');
       const room = await Room.findById(roomId);
@@ -187,30 +216,22 @@ export function registerRoomHandlers(socket, io, { joined }) {
       io.to(roomId).emit('room:request-granted', { roomId, userId });
       io.to(roomId).emit('room:user-joined', { roomId, user: { id: userId } });
 
-      const sockets = await io.in(roomId).fetchSockets();
-      const online = sockets.map((s) => s.user);
-      const memberUserIds2 = room.members.map((m) => m.user);
-      const memberDocs2 = await User.find({ _id: { $in: memberUserIds2 } }).select('username').lean();
-      const memberUsernameMap2 = new Map(memberDocs2.map((u) => [u._id.toString(), u.username]));
-      const members = room.members.map((m) => ({
-        user: m.user.toString(),
-        username: memberUsernameMap2.get(m.user.toString()) || 'unknown',
-        role: m.role,
-        muted: m.muted,
-      }));
+      const [online, members] = await Promise.all([
+        getOnlineUsers(io, roomId),
+        fetchPopulatedMembers(room.members),
+      ]);
       io.to(roomId).emit('room:online', { roomId, online, members });
-
-      // Emit directly to the granted user's private socket room
       io.to(`user:${userId}`).emit('room:auto-join', { roomId });
 
       ack?.({ ok: true });
     } catch (err) {
-      console.error('[socket] room:grant-join error:', err.message);
-      ack?.({ ok: false, error: err.message });
+      const message = getErrorMessage(err);
+      console.error('[socket] room:grant-join error:', message);
+      ack?.({ ok: false, error: message });
     }
   });
 
-  socket.on('room:deny-join', async ({ roomId, userId }, ack) => {
+  socket.on('room:deny-join', async ({ roomId, userId }: { roomId: string; userId: string }, ack?: AckFn) => {
     try {
       if (!roomId || !userId) throw new Error('roomId and userId required');
       const room = await Room.findById(roomId);
@@ -231,8 +252,9 @@ export function registerRoomHandlers(socket, io, { joined }) {
 
       ack?.({ ok: true });
     } catch (err) {
-      console.error('[socket] room:deny-join error:', err.message);
-      ack?.({ ok: false, error: err.message });
+      const message = getErrorMessage(err);
+      console.error('[socket] room:deny-join error:', message);
+      ack?.({ ok: false, error: message });
     }
   });
 }
