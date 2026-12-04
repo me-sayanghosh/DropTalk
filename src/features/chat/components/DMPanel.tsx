@@ -2,6 +2,19 @@ import { useState, useEffect, useRef } from 'react';
 import { api } from '../../../shared/utils/api';
 import { formatBadgeCount, formatCardTime } from '../../../shared/utils/dateUtils';
 import { DMSkeleton } from '../../../shared/components/ui/SkeletonLoaders';
+import type { DMConversation, User } from '../../../types';
+
+interface DMPanelProps {
+  conversations: DMConversation[];
+  currentDM: DMConversation | null;
+  onOpen: (convo: DMConversation) => void;
+  onSendRequest: (toUserId: string) => void;
+  userId?: string;
+  loading?: boolean;
+  onOpenSearch?: () => void;
+  onOpenNotifications?: () => void;
+  unreadNotifCount?: number;
+}
 
 export default function DMPanel({
   conversations,
@@ -13,12 +26,12 @@ export default function DMPanel({
   onOpenSearch,
   onOpenNotifications,
   unreadNotifCount = 0,
-}) {
+}: DMPanelProps) {
   const [search, setSearch] = useState('');
-  const [searchResults, setSearchResults] = useState([]);
+  const [searchResults, setSearchResults] = useState<User[]>([]);
   const [searching, setSearching] = useState(false);
-  const searchTimeoutRef = useRef(null);
-  const searchInputRef = useRef(null);
+  const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
@@ -60,7 +73,7 @@ export default function DMPanel({
     (c) => c.dmStatus === 'accepted' || c.dmInitiator === userId
   );
 
-  function renderConvoItem(convo) {
+  function renderConvoItem(convo: DMConversation) {
     const isActive = currentDM?.id === convo.id;
     const isPending = convo.dmStatus === 'pending';
     const isRecipient = convo.dmInitiator !== userId;

@@ -8,8 +8,7 @@ import useDM from '../hooks/useDM';
 import {
   Channels, TypingIndicator, ThreadPanel,
   MessageList, MessageInput,
-  DMPanel, DMChat, CreateChannelModal, UserProfileCard, ForwardModal, MessageSearchModal,
-  PinnedMessagesModal, ChannelSettingsModal, QuickSwitcherModal, KeyboardShortcutsModal,
+  DMPanel, DMChat,
   CallLogsPanel, CallLogsMainView, ChannelMembersPage,
   WhatsAppShell,
 } from '../components';
@@ -23,8 +22,22 @@ import type { NotificationFilter } from '../../notifications/utils/notificationH
 import { formatBadgeCount } from '../../../shared/utils/dateUtils';
 import { useToast } from '../../../shared/context/ToastContext';
 import { useAuth } from '../../../shared/context/AuthContext';
-import { NotificationItem, CallLog, Room, User } from '../../../types';
+import { CallLog, DMConversation, Message, NotificationItem, Room, User } from '../../../types';
 import NavRail from '../../../shared/components/NavRail';
+import ClassicChatModals from '../components/ClassicChatModals';
+import UserProfileCard from '../components/UserProfileCard';
+import CreateChannelModal from '../components/CreateChannelModal';
+import QuickSwitcherModal from '../components/QuickSwitcherModal';
+import {
+  findDMByTarget,
+  getApiErrorMessage,
+  getEntityId,
+  getInitialMobileView,
+  getInitialTab,
+  NavRailTab,
+  resolveCallTarget,
+  TAB_ORDER,
+} from '../utils/chatHelpers';
 import {
   SECTION_EASE,
   directionalSlideVariants,
@@ -39,11 +52,10 @@ export default function Chat() {
   const [notifFilter, setNotifFilter] = useState<NotificationFilter>('all');
   const {
     user, logout, rooms, roomsLoading, currentRoom, displayMessages, online, members,
-    showMembers, setShowMembers, showPresence, setShowPresence,
-    typingUsers, presenceMap, readReceipts, threadMessage, setThreadMessage,
+    typingUsers, readReceipts, threadMessage, setThreadMessage,
     threadCounts, keyStatus, currentInput, setCurrentInput,
     memberRooms, pendingRooms, replyTo, setReplyTo, replyToData, membersMap,
-    messagesContainerRef, isPrivate, hasKey, unreadCounts, mentionAlerts,
+    messagesContainerRef, isPrivate, unreadCounts, mentionAlerts,
     selectRoom, leaveRoom, handleRequestJoin, createRoom,
     send, handleTyping, deleteMessage, deleteForMe, handleReadReceipt, handleReact, refreshMembers,
     editMessage, editingMessage, setEditingMessage, editLastSentMessage,
@@ -52,7 +64,7 @@ export default function Chat() {
   } = useChat();
 
   const {
-    conversations, currentDM, setCurrentDM, dmMessages, loading: dmLoading,
+    conversations, currentDM, dmMessages, loading: dmLoading,
     pendingCount, openDM, sendDMRequest, sendDMMessage, acceptDM, removeDM, fetchConversations,
   } = useDM();
 
@@ -83,7 +95,7 @@ export default function Chat() {
 
   const [selectedCallLog, setSelectedCallLog] = useState<CallLog | null>(null);
 
-  const { theme, toggleTheme } = useTheme();
+  const { theme } = useTheme();
 
   const router = useRouter();
   const pathname = usePathname() || '';
@@ -96,37 +108,18 @@ export default function Chat() {
   const [showChannelSettingsModal, setShowChannelSettingsModal] = useState(false);
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
-  const [forwardMsg, setForwardMsg] = useState<any>(null);
+  const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
 
-  const getInitialTab = (): 'calls' | 'notifications' | 'dm' | 'chat' => {
-    const p = pathname;
-    if (p.startsWith('/calls')) return 'calls';
-    if (p.startsWith('/notifications')) return 'notifications';
-    if (p.startsWith('/dm')) return 'dm';
-    return 'chat';
-  };
-
-  const getInitialMobileView = (): 'sidebar' | 'chat' => {
-    const p = pathname;
-    if (p.startsWith('/calls') || p.startsWith('/notifications')) return 'chat';
-    return 'sidebar';
-  };
-
-  const [navRailTab, setNavRailTab] = useState<'calls' | 'notifications' | 'dm' | 'chat'>(getInitialTab);
+  const [navRailTab, setNavRailTab] = useState<NavRailTab>(() => getInitialTab(pathname));
   const [sectionDirection, setSectionDirection] = useState<NavigationDirection>(1);
   const [channelView, setChannelView] = useState<'chat' | 'members'>('chat');
   const [dmRequestToast, setDmRequestToast] = useState<string | null>(null);
-  const [mobileActiveView, setMobileActiveView] = useState<'sidebar' | 'chat'>(getInitialMobileView);
-  const [layoutMode, setLayoutMode] = useState<'whatsapp' | 'classic'>('whatsapp');
+  const [mobileActiveView, setMobileActiveView] = useState<'sidebar' | 'chat'>(() =>
+    getInitialMobileView(pathname)
+  );
+  const layoutMode: 'whatsapp' | 'classic' = 'whatsapp';
 
-  const TAB_ORDER: Record<'chat' | 'dm' | 'calls' | 'notifications', number> = {
-    chat: 0,
-    dm: 1,
-    calls: 2,
-    notifications: 3,
-  };
-
-  const switchNavTab = (nextTab: 'calls' | 'notifications' | 'dm' | 'chat', explicitDir?: NavigationDirection) => {
+  const switchNavTab = (nextTab: NavRailTab, explicitDir?: NavigationDirection) => {
     if (nextTab === navRailTab) return;
     const dir: NavigationDirection =
       explicitDir ?? (TAB_ORDER[nextTab] >= TAB_ORDER[navRailTab] ? 1 : -1);
@@ -153,9 +146,7 @@ export default function Chat() {
       const dmMatch = p.match(/^\/dm\/([^/?#]+)/);
       if (dmMatch && dmMatch[1]) {
         const targetDmId = dmMatch[1];
-        const found = conversations.find(
-          (c: any) => c.id === targetDmId || c._id === targetDmId || c.partner?.id === targetDmId
-        );
+        const found = findDMByTarget(conversations, targetDmId);
         if (found && currentDM?.id !== found.id) {
           openDM(found);
         }
@@ -168,9 +159,7 @@ export default function Chat() {
       const chMatch = p.match(/^\/channels\/([^/?#]+)/);
       if (chMatch && chMatch[1]) {
         const targetRoomId = chMatch[1];
-        const found = rooms.find(
-          (r: Room) => r.id === targetRoomId || (r as any)._id === targetRoomId
-        );
+        const found = rooms.find((r) => getEntityId(r) === targetRoomId);
         if (found && currentRoom?.id !== found.id) {
           selectRoom(found);
         }
@@ -181,8 +170,8 @@ export default function Chat() {
     }
 
     const tab = searchParams.get('tab');
-    if (tab && ['calls', 'notifications', 'dm', 'chat'].includes(tab)) {
-      setNavRailTab(tab as any);
+    if (tab && (tab === 'calls' || tab === 'notifications' || tab === 'dm' || tab === 'chat')) {
+      setNavRailTab(tab);
     }
     if (searchParams.get('openCreate') === 'true') {
       setShowCreateModal(true);
@@ -241,33 +230,39 @@ export default function Chat() {
       const listToSearch = (freshConvos && freshConvos.length > 0) ? freshConvos : conversations;
 
       const targetDM = listToSearch.find(
-        (c: any) =>
-          c.id?.toString() === notifRoomId ||
-          c._id?.toString() === notifRoomId ||
-          c.partner?.id?.toString() === notif.actorId?.toString() ||
-          c.partner?.id?.toString() === (notif.actor as any)?.id?.toString()
+        (c) =>
+          getEntityId(c) === notifRoomId ||
+          getEntityId(c.partner) === notif.actorId?.toString() ||
+          getEntityId(c.partner) === getEntityId(notif.actor)
       );
 
       if (targetDM) {
         await openDM(targetDM);
       } else if (notifRoomId) {
-        await openDM({ id: notifRoomId, partner: notif.actor || { id: notif.actorId || '', username: 'User' } } as any);
+        const fallbackPartner: User = notif.actor || {
+          id: notif.actorId || '',
+          username: 'User',
+        };
+        await openDM({
+          id: notifRoomId,
+          name: fallbackPartner.username,
+          type: 'private',
+          isDM: true,
+          partner: fallbackPartner,
+        });
       }
     } else {
       setNavRailTab('chat');
-      const targetRoom = rooms.find(
-        (r: Room) => r.id?.toString() === notifRoomId || (r as any)._id?.toString() === notifRoomId
-      );
+      const targetRoom = rooms.find((r) => getEntityId(r) === notifRoomId);
       if (targetRoom) {
         selectRoom(targetRoom);
       }
     }
   }
 
-  // Handle "Message Privately" clicked on a group message
   async function handleDMUser(toUserId: string, toUsername?: string) {
-    const myId = user?.id || (user as any)?._id;
-    if (myId && String(toUserId) === String(myId)) {
+    const myId = getEntityId(user);
+    if (myId && String(toUserId) === myId) {
       if (showToast) {
         showToast({
           title: 'Direct Message',
@@ -285,7 +280,6 @@ export default function Chat() {
     try {
       const dmText = `Hi! I want to message you privately.`;
       const room = await sendDMRequest(toUserId, dmText);
-      // Switch to DM tab and open the conversation
       setNavRailTab('dm');
       openDM({ ...room, partner: { id: toUserId, username: toUsername || 'User' } });
       const successMsg = `DM request sent to @${toUsername || 'User'}`;
@@ -300,8 +294,8 @@ export default function Chat() {
         setDmRequestToast(successMsg);
         setTimeout(() => setDmRequestToast(null), 3000);
       }
-    } catch (err: any) {
-      const errMsg = err?.response?.data?.error || err.message || 'Failed to send DM request';
+    } catch (err: unknown) {
+      const errMsg = getApiErrorMessage(err, 'Failed to send DM request');
       if (showToast) {
         showToast({
           title: 'Direct Message Failed',
@@ -316,45 +310,23 @@ export default function Chat() {
     }
   }
 
-  const handleStartCall = (toUserId: string | null, roomId: string | null, isVideo = false, userObj: any = null) => {
-    let targetName = userObj?.name || userObj?.username;
-    let targetProfileImage = userObj?.profileImage || userObj?.avatar;
-
-    if (!toUserId && roomId) {
-      if (!targetName && currentRoom?.id === roomId) {
-        targetName = currentRoom.name;
-      } else if (!targetName) {
-        const matchedRoom = rooms.find((r: Room) => r.id === roomId);
-        targetName = matchedRoom?.name || 'Group Channel';
-      }
-      targetName = targetName?.replace(/^#/, '');
-    }
-
-    if (!targetName && toUserId && membersMap?.[toUserId]) {
-      targetName = membersMap[toUserId];
-    }
-    if (!targetName && toUserId && conversations) {
-      const c = conversations.find((con: any) => con.partner?.id === toUserId || con.partner?.userId === toUserId);
-      if (c) {
-        targetName = c.partner?.name || c.partner?.username;
-        targetProfileImage = c.partner?.profileImage || c.partner?.avatar;
-      }
-    }
-    if (!targetName && toUserId && callLogs) {
-      const l = callLogs.find((log: any) => log.partner?.id === toUserId || log.receiverId === toUserId);
-      if (l) {
-        targetName = l.partner?.name || l.partner?.username;
-        targetProfileImage = l.partner?.profileImage || l.partner?.avatar;
-      }
-    }
-    if (!targetName && toUserId && currentDM?.partner) {
-      const p = currentDM.partner as any;
-      if (p.id === toUserId || p._id === toUserId) {
-        targetName = p.name || p.username;
-        targetProfileImage = p.profileImage || p.avatar;
-      }
-    }
-
+  const handleStartCall = (
+    toUserId: string | null,
+    roomId: string | null,
+    isVideo = false,
+    userObj: User | null = null
+  ) => {
+    const { targetName, targetProfileImage } = resolveCallTarget({
+      toUserId,
+      roomId,
+      userObj,
+      currentRoom,
+      rooms,
+      membersMap,
+      conversations,
+      callLogs,
+      currentDM,
+    });
     startCall(toUserId, roomId || undefined, isVideo, targetName, targetProfileImage);
   };
 
@@ -366,7 +338,7 @@ export default function Chat() {
     }
   };
 
-  const handleOpenDM = async (convo: any) => {
+  const handleOpenDM = async (convo: DMConversation) => {
     await openDM(convo);
     setMobileActiveView('chat');
     if (pathname !== `/dm/${convo.id}`) {
@@ -387,7 +359,7 @@ export default function Chat() {
           activeRoom={currentRoom}
           activeDM={currentDM}
           messages={currentDM ? dmMessages : displayMessages}
-          onlineUsers={online.map((o: any) => o.id || o._id || o)}
+          onlineUsers={online.map((o) => o.id)}
           typingUsers={typingUsers}
           onSelectRoom={handleSelectRoom}
           onSelectDM={handleOpenDM}
@@ -414,12 +386,12 @@ export default function Chat() {
             setUser((prev) => {
               if (!prev) return prev;
               const existing = prev.privacySettings?.blockedUsers || [];
-              if (existing.some((id: any) => id?.toString() === targetUserId?.toString())) return prev;
+              if (existing.some((id) => String(id) === String(targetUserId))) return prev;
               return {
                 ...prev,
                 privacySettings: {
                   ...prev.privacySettings,
-                  blockedUsers: [...existing, targetUserId as any],
+                  blockedUsers: [...existing, targetUserId],
                 },
               };
             });
@@ -432,7 +404,7 @@ export default function Chat() {
                 privacySettings: {
                   ...prev.privacySettings,
                   blockedUsers: prev.privacySettings.blockedUsers.filter(
-                    (id: any) => id?.toString() !== targetUserId?.toString()
+                    (id) => String(id) !== String(targetUserId)
                   ),
                 },
               };
@@ -468,12 +440,12 @@ export default function Chat() {
         {selectedProfileUser && (
           <UserProfileCard
             user={selectedProfileUser}
-            isOnline={online.some((o: any) => o.id === selectedProfileUser.id || o._id === selectedProfileUser.id)}
-            currentUserId={user?.id || (user as any)?._id}
+            isOnline={online.some((o) => o.id === selectedProfileUser.id)}
+            currentUserId={getEntityId(user)}
             onClose={() => setSelectedProfileUser(null)}
             onStartDM={(toUserId: string) => handleDMUser(toUserId, selectedProfileUser.username)}
-            onStartCall={(targetUserId: string, isVideo: boolean, partnerData?: any) =>
-              handleStartCall(targetUserId, undefined, isVideo, partnerData || selectedProfileUser)
+            onStartCall={(targetUserId: string, isVideo: boolean, partnerData?: User) =>
+              handleStartCall(targetUserId, null, isVideo, partnerData || selectedProfileUser)
             }
             onMention={(username: string) => {
               setCurrentInput((prev) => (prev ? `${prev} @${username} ` : `@${username} `));
@@ -531,7 +503,7 @@ export default function Chat() {
               <CallLogsPanel
                 logs={callLogs}
                 loading={callLogsLoading}
-                onSelectLog={(log: any) => { setSelectedCallLog(log); setMobileActiveView('chat'); }}
+                onSelectLog={(log) => { setSelectedCallLog(log); setMobileActiveView('chat'); }}
                 onStartCall={handleStartCall}
                 onDeleteLog={deleteCallLog}
                 onClearHistory={clearCallHistory}
@@ -796,7 +768,7 @@ export default function Chat() {
                         room={currentRoom}
                         members={members}
                         online={online}
-                        currentUserId={user?.id || (user as any)?._id}
+                        currentUserId={getEntityId(user)}
                         onBack={() => setChannelView('chat')}
                         onMemberUpdate={refreshMembers}
                         onOpenProfile={(u) => setSelectedProfileUser(u)}
@@ -847,7 +819,7 @@ export default function Chat() {
                         >
                           <MessageList
                             messages={displayMessages}
-                            meId={user?.id || (user as any)?._id}
+                            meId={getEntityId(user)}
                             onDelete={deleteMessage}
                             onDeleteForMe={deleteForMe}
                             members={members}
@@ -947,136 +919,42 @@ export default function Chat() {
         </AnimatePresence>
       </main>
 
-      {/* Create Channel Modal */}
-      <AnimatePresence>
-        {showCreateModal && (
-          <motion.div
-            key="classic-create-modal"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2, ease: SECTION_EASE }}
-          >
-            <CreateChannelModal
-              onClose={() => setShowCreateModal(false)}
-              onCreate={createRoom}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* User Profile Card Popover */}
-      <AnimatePresence>
-        {selectedProfileUser && (
-          <motion.div
-            key="classic-profile-card"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2, ease: SECTION_EASE }}
-          >
-            <UserProfileCard
-              user={selectedProfileUser}
-              isOnline={online.some((o) => o.id === selectedProfileUser.id || (o as any)._id === selectedProfileUser.id)}
-              currentUserId={user?.id || (user as any)?._id}
-              onClose={() => setSelectedProfileUser(null)}
-              onStartDM={(toUserId: string) => handleDMUser(toUserId, selectedProfileUser.username)}
-              onStartCall={(targetUserId: string, isVideo: boolean, partnerData?: any) =>
-                handleStartCall(targetUserId, undefined, isVideo, partnerData || selectedProfileUser)
-              }
-              onMention={(username: string) => {
-                setCurrentInput((prev) => (prev ? `${prev} @${username} ` : `@${username} `));
-              }}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Message Search Modal */}
-      {showSearchModal && currentRoom && (
-        <MessageSearchModal
-          roomId={currentRoom.id}
-          isOpen={showSearchModal}
-          onClose={() => setShowSearchModal(false)}
-          onJumpToMessage={(msgId: string) => {
-            const el = document.getElementById(`msg-${msgId}`);
-            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }}
-        />
-      )}
-
-      {/* Pinned Messages Modal */}
-      {showPinnedModal && currentRoom && (
-        <PinnedMessagesModal
-          isOpen={showPinnedModal}
-          roomId={currentRoom.id}
-          onClose={() => setShowPinnedModal(false)}
-          pinnedMessages={currentRoom.pinnedMessages || []}
-          allMessages={displayMessages}
-          onUnpin={unpinMessage}
-          onJumpToMessage={(msgId: string) => {
-            const el = document.getElementById(`msg-${msgId}`);
-            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }}
-        />
-      )}
-
-      {/* Forward Message Modal */}
-      <AnimatePresence>
-        {forwardMsg && (
-          <motion.div
-            key="classic-forward-modal"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2, ease: SECTION_EASE }}
-          >
-            <ForwardModal
-              message={forwardMsg}
-              rooms={rooms}
-              conversations={conversations}
-              onClose={() => setForwardMsg(null)}
-              onForward={forwardMessage}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Channel Settings Modal */}
-      <AnimatePresence>
-        {showChannelSettingsModal && currentRoom && (
-          <motion.div
-            key="classic-channel-settings-modal"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2, ease: SECTION_EASE }}
-          >
-            <ChannelSettingsModal
-              room={currentRoom}
-              onClose={() => setShowChannelSettingsModal(false)}
-              onUpdated={(updatedRoom: Room) => {
-                selectRoom(updatedRoom);
-              }}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Quick Switcher Modal (Ctrl + K) */}
-      <QuickSwitcherModal
-        isOpen={showQuickSwitcher}
-        onClose={() => setShowQuickSwitcher(false)}
+      <ClassicChatModals
+        showCreateModal={showCreateModal}
+        onCloseCreateModal={() => setShowCreateModal(false)}
+        onCreateRoom={createRoom}
+        selectedProfileUser={selectedProfileUser}
+        onCloseProfile={() => setSelectedProfileUser(null)}
+        online={online}
+        currentUserId={getEntityId(user)}
+        onStartDM={(toUserId, username) => handleDMUser(toUserId, username)}
+        onStartCall={(targetUserId, isVideo, partnerData) =>
+          handleStartCall(targetUserId, null, isVideo, partnerData || selectedProfileUser)
+        }
+        onMentionUser={(username) => {
+          setCurrentInput((prev) => (prev ? `${prev} @${username} ` : `@${username} `));
+        }}
+        currentRoom={currentRoom}
+        showSearchModal={showSearchModal}
+        onCloseSearchModal={() => setShowSearchModal(false)}
+        showPinnedModal={showPinnedModal}
+        onClosePinnedModal={() => setShowPinnedModal(false)}
+        displayMessages={displayMessages}
+        onUnpinMessage={unpinMessage}
+        forwardMsg={forwardMsg}
+        onCloseForwardModal={() => setForwardMsg(null)}
         rooms={rooms}
         conversations={conversations}
-        onSelectChannel={(room: Room) => { setNavRailTab('chat'); selectRoom(room); }}
-        onSelectDM={(convo: any) => { setNavRailTab('dm'); openDM(convo); }}
-      />
-
-      {/* Keyboard Shortcuts Modal (Ctrl + /) */}
-      <KeyboardShortcutsModal
-        isOpen={showShortcutsModal}
-        onClose={() => setShowShortcutsModal(false)}
+        onForwardMessage={forwardMessage}
+        showChannelSettingsModal={showChannelSettingsModal}
+        onCloseChannelSettingsModal={() => setShowChannelSettingsModal(false)}
+        onSelectRoom={selectRoom}
+        showQuickSwitcher={showQuickSwitcher}
+        onCloseQuickSwitcher={() => setShowQuickSwitcher(false)}
+        onSelectQuickChannel={(room) => { setNavRailTab('chat'); selectRoom(room); }}
+        onSelectQuickDM={(convo) => { setNavRailTab('dm'); openDM(convo); }}
+        showShortcutsModal={showShortcutsModal}
+        onCloseShortcutsModal={() => setShowShortcutsModal(false)}
       />
     </div>
   );

@@ -1,5 +1,16 @@
 import { useEffect } from 'react';
 import { Lock, MessageSquare } from 'lucide-react';
+import type { User } from '../../../types';
+
+interface UserProfileCardProps {
+  user: User | null;
+  isOnline?: boolean;
+  onClose: () => void;
+  onStartDM?: (userId: string) => void;
+  onMention?: (username: string) => void;
+  onStartCall?: (userId: string, isVideo: boolean, partnerData?: User) => void;
+  currentUserId?: string;
+}
 
 export default function UserProfileCard({
   user,
@@ -9,7 +20,7 @@ export default function UserProfileCard({
   onMention,
   onStartCall,
   currentUserId,
-}) {
+}: UserProfileCardProps) {
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') onClose();
@@ -73,7 +84,8 @@ export default function UserProfileCard({
               <button
                 className="user-card-btn primary"
                 onClick={() => {
-                  onStartDM(user.id || user._id);
+                  const targetId = user.id || user._id;
+                  if (targetId) onStartDM(targetId);
                   onClose();
                 }}
               >

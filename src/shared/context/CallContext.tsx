@@ -7,7 +7,7 @@ import { useCalls } from '../../features/calls/hooks/useCalls';
 import CallOverlay from '../../features/chat/components/CallOverlay';
 import type { User } from '../../types';
 
-type MembersLookup = Record<string, string | (Partial<User> & { user?: string })>;
+export type MembersLookup = Record<string, string | (Partial<User> & { user?: string })>;
 type CallEndDetails = Parameters<ReturnType<typeof useCalls>['addCallLog']>[0];
 
 export type CallContextValue = ReturnType<typeof useWebRTC> &
