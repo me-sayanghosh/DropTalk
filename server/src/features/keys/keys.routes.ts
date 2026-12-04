@@ -1,4 +1,5 @@
 import { Router, type Response } from 'express';
+import mongoose from 'mongoose';
 import { requireAuth } from '../../shared/middleware/auth';
 import { Room } from '../rooms/room.model';
 import { generateKeyId, getErrorMessage } from '../../shared/utils/helpers';
@@ -6,10 +7,21 @@ import { generateKeyId, getErrorMessage } from '../../shared/utils/helpers';
 const router = Router();
 router.use(requireAuth);
 
+router.param('roomId', (_req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ error: 'Invalid roomId' });
+  }
+  next();
+});
+
 async function requireMemberRoom(roomId: string, userId: string, res: Response) {
   const room = await Room.findById(roomId);
   if (!room) {
     res.status(404).json({ error: 'room not found' });
+    return null;
+  }
+  if ((room.bannedUsers || []).some((b) => b.user.toString() === userId)) {
+    res.status(403).json({ error: 'you are banned from this room' });
     return null;
   }
   const member = room.members.find((m) => m.user.toString() === userId);
@@ -23,16 +35,24 @@ async function requireMemberRoom(roomId: string, userId: string, res: Response) 
 router.post('/:roomId/keys', async (req, res) => {
   try {
     const { encryptedKey, targetUserId } = req.body || {};
-    if (!encryptedKey) return res.status(400).json({ error: 'encryptedKey required' });
+    if (!encryptedKey || typeof encryptedKey !== 'string') {
+      return res.status(400).json({ error: 'encryptedKey required' });
+    }
 
     const access = await requireMemberRoom(String(req.params.roomId), req.user.id, res);
     if (!access) return;
     const { room, member } = access;
 
-    const effectiveUserId = targetUserId || req.user.id;
-    if (targetUserId && targetUserId !== req.user.id) {
+    const effectiveUserId = targetUserId ? String(targetUserId) : req.user.id;
+    if (targetUserId && effectiveUserId !== req.user.id) {
       if (member.role !== 'owner' && member.role !== 'moderator') {
         return res.status(403).json({ error: 'only owner or moderator can store keys for other members' });
+      }
+      if (!mongoose.Types.ObjectId.isValid(effectiveUserId)) {
+        return res.status(400).json({ error: 'invalid targetUserId' });
+      }
+      if (!room.members.some((m) => m.user.toString() === effectiveUserId)) {
+        return res.status(404).json({ error: 'target user is not a member of this room' });
       }
     }
 

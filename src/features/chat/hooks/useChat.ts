@@ -119,6 +119,7 @@ export default function useChat() {
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
   const [currentInput, setCurrentInput] = useState('');
   const [memberRooms, setMemberRooms] = useState<Set<string>>(new Set());
+  const memberRoomsRef = useRef<Set<string>>(new Set());
   const [pendingRooms, setPendingRooms] = useState<Set<string>>(new Set());
   const [replyTo, setReplyTo] = useState<ReplyToSummary | null>(null);
   const [replyToData, setReplyToData] = useState<Record<string, ReplyToSummary>>({});
@@ -179,7 +180,9 @@ export default function useChat() {
         const fetchedRooms = r.data.rooms || [];
         setRooms(fetchedRooms);
         cacheManager.setRoomsCache(fetchedRooms);
-        setMemberRooms(new Set(r.data.memberships || []));
+        const nextMemberSet = new Set(r.data.memberships || []);
+        memberRoomsRef.current = nextMemberSet;
+        setMemberRooms(nextMemberSet);
         setPendingRooms(new Set(r.data.pending || []));
         if (fetchedRooms.length > 0 && !currentRoomRef.current) {
           let targetRoom: Room | undefined;
@@ -220,40 +223,69 @@ export default function useChat() {
     }
   }
 
-  async function initiateKeyExchange(roomId: string) {
+  function decryptLoadedMessages(roomId: string, loaded: Message[]) {
+    for (const msg of loaded) {
+      if (!msg.deleted && msg.text) {
+        maybeDecrypt(roomId, msg);
+      }
+    }
+  }
+
+  async function initiateKeyExchange(roomId: string): Promise<void> {
     const socket = getSocket();
     if (!socket) return;
 
     const publicKeyJwk = await getPublicKeyJwk();
-    socket.emit(
-      'room:key-request',
-      { roomId, publicKeyJwk },
-      async (resp: { ok?: boolean; hasKey?: boolean; encryptedKeys?: Array<{ key: string }> }) => {
-        if (!resp?.ok) return;
-        if (resp.hasKey && resp.encryptedKeys) {
-          try {
-            const privKey = await importStoredRsaPrivateKey();
-            if (!privKey) return;
-            for (const enc of resp.encryptedKeys) {
-              try {
-                const aesKey = await decryptRoomKey(privKey, enc.key);
-                storeRoomKey(roomId, aesKey);
-                setKeyStatus('ready');
-                return;
-              } catch {
-                // Try the next encrypted key envelope if the key pair rotated
-              }
-            }
-            setKeyStatus('error');
-          } catch (err) {
-            console.error('key decrypt failed:', err);
-            setKeyStatus('error');
-          }
-        } else {
-          setKeyStatus('waiting');
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
         }
-      },
-    );
+      };
+      const timer = setTimeout(done, 2000);
+
+      socket.emit(
+        'room:key-request',
+        { roomId, publicKeyJwk },
+        async (resp: { ok?: boolean; hasKey?: boolean; encryptedKeys?: Array<{ key: string }> }) => {
+          clearTimeout(timer);
+          if (!resp?.ok) {
+            done();
+            return;
+          }
+          if (resp.hasKey && resp.encryptedKeys) {
+            try {
+              const privKey = await importStoredRsaPrivateKey();
+              if (!privKey) {
+                done();
+                return;
+              }
+              for (const enc of resp.encryptedKeys) {
+                try {
+                  const aesKey = await decryptRoomKey(privKey, enc.key);
+                  storeRoomKey(roomId, aesKey);
+                  setKeyStatus('ready');
+                  decryptLoadedMessages(roomId, messagesRef.current);
+                  done();
+                  return;
+                } catch {
+                  // Try the next encrypted key envelope if the key pair rotated
+                }
+              }
+              setKeyStatus('error');
+            } catch (err) {
+              console.error('key decrypt failed:', err);
+              setKeyStatus('error');
+            }
+          } else {
+            setKeyStatus('waiting');
+          }
+          done();
+        },
+      );
+    });
   }
 
   async function handleKeyReceive({ roomId, encryptedKey }: { roomId: string; encryptedKey: string }) {
@@ -265,14 +297,7 @@ export default function useChat() {
       setKeyStatus('ready');
 
       if (roomId === currentRoomRef.current) {
-        setMessages((prev) => {
-          for (const msg of prev) {
-            if (!msg.deleted && msg.text && !decryptedMessagesRef.current[msg.id]) {
-              maybeDecrypt(roomId, msg);
-            }
-          }
-          return prev;
-        });
+        decryptLoadedMessages(roomId, messagesRef.current);
       }
 
       const socket = getSocket();
@@ -288,6 +313,9 @@ export default function useChat() {
     }
   }
 
+  const handleKeyReceiveRef = useRef(handleKeyReceive);
+  handleKeyReceiveRef.current = handleKeyReceive;
+
   async function setupPrivateRoom(room: Room) {
     const roomId = room.id;
     if (getRoomKey(roomId)) {
@@ -298,9 +326,14 @@ export default function useChat() {
     const socket = getSocket();
     if (!socket) return;
 
-    socket.off('room:key-receive');
-    socket.once('room:key-receive', handleKeyReceive);
-    initiateKeyExchange(roomId);
+    const onKeyReceive = (payload: { roomId: string; encryptedKey: string }) => {
+      if (payload.roomId === roomId) {
+        socket.off('room:key-receive', onKeyReceive);
+        handleKeyReceiveRef.current(payload);
+      }
+    };
+    socket.on('room:key-receive', onKeyReceive);
+    await initiateKeyExchange(roomId);
   }
 
   useEffect(() => {
@@ -406,11 +439,31 @@ export default function useChat() {
       }
     });
 
-    socket.on('message:edited', ({ roomId, messageId, text, edited, editedAt }: { roomId: string; messageId: string; text: string; edited: boolean; editedAt: string }) => {
+    socket.on('message:edited', async ({ roomId, messageId, text, edited, editedAt }: { roomId: string; messageId: string; text: string; edited: boolean; editedAt: string }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) =>
           prev.map((m) => (m.id === messageId ? { ...m, text, edited, editedAt } : m)),
         );
+        const aesKey = getRoomKey(roomId);
+        if (aesKey && text) {
+          try {
+            const plain = await decryptText(aesKey, text);
+            setDecryptedMessages((prev) => ({ ...prev, [messageId]: plain }));
+          } catch {
+            setDecryptedMessages((prev) => {
+              const n = { ...prev };
+              delete n[messageId];
+              return n;
+            });
+          }
+        } else {
+          setDecryptedMessages((prev) => {
+            if (!(messageId in prev)) return prev;
+            const n = { ...prev };
+            delete n[messageId];
+            return n;
+          });
+        }
       }
     });
 
@@ -649,13 +702,16 @@ export default function useChat() {
     };
   }, []);
 
-  async function selectRoom(room: Room | null) {
+  const selectRoom = useCallback(async (room: Room | null) => {
     if (!room) return;
+    const prevRoomId = currentRoomRef.current;
     const socket = socketRef.current;
-    if (currentRoom && socket) socket.emit('room:leave', { roomId: currentRoom.id });
+    if (prevRoomId && prevRoomId !== room.id && socket) {
+      socket.emit('room:leave', { roomId: prevRoomId });
+    }
+    currentRoomRef.current = room.id;
     setCurrentRoom(room);
 
-    // Instant Stale-While-Revalidate message rendering
     const cachedMsgs = cacheManager.getRoomMessages(room.id);
     if (cachedMsgs && cachedMsgs.length > 0) {
       setMessages(cachedMsgs);
@@ -672,51 +728,47 @@ export default function useChat() {
     setDecryptedMessages({});
     setKeyStatus(null);
     setReplyTo(null);
-    // Clear unread count for this room
     setUnreadCounts((prev) => {
       const n = { ...prev };
       delete n[room.id];
       return n;
     });
 
-    const isMember = memberRooms.has(room.id);
+    const isMember = memberRoomsRef.current.has(room.id);
     if (room.type === 'private' && !isMember) return;
 
     try {
       const res = await api.get(`/rooms/${room.id}/messages`);
-      let msgs = res.data.messages || [];
+      const msgs = res.data.messages || [];
 
-      // Persist to cache
       cacheManager.setRoomMessages(room.id, msgs);
-
-      if (room.type === 'private') {
-        await setupPrivateRoom(room);
-      }
-
       setMessages(msgs);
 
       if (msgs.length > 0) {
         setLastSeenMessage(room.id, msgs[msgs.length - 1].id);
       }
 
-      if (room.type === 'private' && getRoomKey(room.id)) {
-        for (const msg of msgs) {
-          if (!msg.deleted && msg.text) {
-            maybeDecrypt(room.id, msg);
-          }
-        }
-      }
-
       if (socket) {
-        socket.emit('room:join', { roomId: room.id }, (resp: { ok?: boolean; online?: OnlineUser[]; members?: RoomMember[] }) => {
-          if (resp?.ok) {
-            if (resp.online) setOnline(resp.online);
-            if (resp.members) setMembers(resp.members);
-          }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1500);
+          socket.emit('room:join', { roomId: room.id }, (resp: { ok?: boolean; online?: OnlineUser[]; members?: RoomMember[] }) => {
+            clearTimeout(timer);
+            if (resp?.ok) {
+              if (resp.online) setOnline(resp.online);
+              if (resp.members) setMembers(resp.members);
+            }
+            resolve();
+          });
         });
       }
 
-      // Always fetch members via HTTP so user list is populated even without WebSockets
+      if (room.type === 'private') {
+        await setupPrivateRoom(room);
+        if (getRoomKey(room.id)) {
+          decryptLoadedMessages(room.id, msgs);
+        }
+      }
+
       api
         .get(`/rooms/${room.id}/members`)
         .then((resp) => {
@@ -728,7 +780,7 @@ export default function useChat() {
     } catch (e) {
       console.warn('Failed to load room messages:', e);
     }
-  }
+  }, []);
 
   function leaveRoom(roomOrId: Room | string) {
     const roomId = typeof roomOrId === 'string' ? roomOrId : roomOrId?.id;
@@ -765,18 +817,17 @@ export default function useChat() {
     const res = await api.post<{ room: Room }>('/rooms', body);
     const data = res.data;
     setRooms((prev) => (prev.find((r) => r.id === data.room.id) ? prev : [...prev, data.room]));
+    memberRoomsRef.current = new Set([...memberRoomsRef.current, data.room.id]);
+    setMemberRooms(new Set(memberRoomsRef.current));
 
+    let encryptedForStore: string | null = null;
     if (type === 'private') {
       try {
         const aesKey = await generateRoomKey();
         storeRoomKey(data.room.id, aesKey);
         const pubJwk = await getPublicKeyJwk();
         if (pubJwk) {
-          const encrypted = await encryptRoomKey(pubJwk, aesKey);
-          const socket = getSocket();
-          if (socket) {
-            socket.emit('room:key-store', { roomId: data.room.id, encryptedKey: encrypted });
-          }
+          encryptedForStore = await encryptRoomKey(pubJwk, aesKey);
         }
         setKeyStatus('ready');
       } catch (err) {
@@ -784,7 +835,15 @@ export default function useChat() {
       }
     }
 
-    selectRoom(data.room).catch(() => {});
+    await selectRoom(data.room);
+
+    if (encryptedForStore) {
+      const socket = getSocket();
+      if (socket?.connected) {
+        socket.emit('room:key-store', { roomId: data.room.id, encryptedKey: encryptedForStore });
+      }
+      api.post(`/rooms/${data.room.id}/keys`, { encryptedKey: encryptedForStore }).catch(() => {});
+    }
   }
 
   async function send(
@@ -1026,19 +1085,34 @@ export default function useChat() {
     }
   }
 
-  function editMessage(messageId: string, newText: string) {
+  async function editMessage(messageId: string, newText: string) {
     if (!currentRoom || !messageId || !newText?.trim()) return;
+    const trimmed = newText.trim();
+    const roomId = currentRoom.id;
+    let payloadText = trimmed;
+    const aesKey = currentRoom.type === 'private' ? getRoomKey(roomId) : undefined;
+    if (aesKey) {
+      payloadText = await encryptText(aesKey, trimmed);
+    }
+
     const socket = getSocket();
     if (socket && socket.connected) {
-      socket.emit('message:edit', { roomId: currentRoom.id, messageId, text: newText.trim() });
+      socket.emit('message:edit', { roomId, messageId, text: payloadText });
+      if (aesKey) {
+        setDecryptedMessages((prev) => ({ ...prev, [messageId]: trimmed }));
+      }
     } else {
-      api.patch(`/rooms/${currentRoom.id}/messages/${messageId}`, { text: newText.trim() })
+      api
+        .patch(`/rooms/${roomId}/messages/${messageId}`, { text: payloadText })
         .then((res) => {
           if (res.data?.message) {
             const { text, edited, editedAt } = res.data.message;
             setMessages((prev) =>
-              prev.map((m) => (m.id === messageId ? { ...m, text, edited, editedAt } : m))
+              prev.map((m) => (m.id === messageId ? { ...m, text, edited, editedAt } : m)),
             );
+            if (aesKey) {
+              setDecryptedMessages((prev) => ({ ...prev, [messageId]: trimmed }));
+            }
           }
         })
         .catch((err) => console.error('REST editMessage error:', err));

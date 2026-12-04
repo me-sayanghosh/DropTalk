@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import type { Server, Socket } from 'socket.io';
 import { Room } from '../rooms/room.model';
 import { generateKeyId, getErrorMessage } from '../../shared/utils/helpers';
@@ -23,6 +24,23 @@ function upsertRoomKey(room: KeyStoreRoom, userId: string, encryptedKey: string)
   }
 }
 
+async function verifyRoomKeyMember(roomId: string, userId: string, joined: Set<string>) {
+  if (!mongoose.Types.ObjectId.isValid(roomId)) {
+    throw new Error('invalid roomId');
+  }
+  const room = await Room.findById(roomId);
+  if (!room) throw new Error('room not found');
+
+  const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === userId);
+  if (isBanned) throw new Error('you are banned from this room');
+
+  const member = room.members.find((m) => m.user.toString() === userId);
+  if (!member) throw new Error('not a member of this room');
+
+  if (!joined.has(roomId)) throw new Error('join the room first');
+  return { room, member };
+}
+
 export function registerKeyHandlers(
   socket: Socket,
   io: Server,
@@ -31,10 +49,7 @@ export function registerKeyHandlers(
   socket.on('room:key-request', async ({ roomId, publicKeyJwk }: { roomId: string; publicKeyJwk?: unknown }, ack?: AckFn) => {
     try {
       if (!roomId) throw new Error('roomId required');
-      if (!joined.has(roomId)) throw new Error('join the room first');
-
-      const room = await Room.findById(roomId);
-      if (!room) throw new Error('room not found');
+      const { room } = await verifyRoomKeyMember(roomId, socket.user.id, joined);
       if (room.type !== 'private') throw new Error('key exchange only for private rooms');
 
       if (publicKeyJwk && socket.user) {
@@ -73,13 +88,26 @@ export function registerKeyHandlers(
 
   socket.on('room:key-share', async ({ roomId, targetUserId, encryptedKey }: { roomId: string; targetUserId: string; encryptedKey: string }, ack?: AckFn) => {
     try {
-      if (!roomId || !targetUserId || !encryptedKey) {
+      if (!roomId || !targetUserId || !encryptedKey || typeof encryptedKey !== 'string') {
         throw new Error('roomId, targetUserId, and encryptedKey required');
       }
-      if (!joined.has(roomId)) throw new Error('join the room first');
+      if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+        throw new Error('invalid targetUserId');
+      }
 
-      const room = await Room.findById(roomId);
-      if (!room) throw new Error('room not found');
+      const { room, member } = await verifyRoomKeyMember(roomId, socket.user.id, joined);
+
+      const targetBanned = (room.bannedUsers || []).some((b) => b.user.toString() === targetUserId);
+      if (targetBanned) throw new Error('target user is banned from this room');
+
+      const targetIsMember = room.members.some((m) => m.user.toString() === targetUserId);
+      if (!targetIsMember) throw new Error('target user is not a member of this room');
+
+      const existingKey = (room.encryptedKeys || []).find((ek) => ek.user.toString() === targetUserId);
+      const isAdmin = member.role === 'owner' || member.role === 'moderator';
+      if (existingKey && targetUserId !== socket.user.id && !isAdmin) {
+        throw new Error('only room admins can overwrite an existing member key');
+      }
 
       upsertRoomKey(room, targetUserId, encryptedKey);
       await room.save();
@@ -110,11 +138,10 @@ export function registerKeyHandlers(
 
   socket.on('room:key-store', async ({ roomId, encryptedKey }: { roomId: string; encryptedKey: string }, ack?: AckFn) => {
     try {
-      if (!roomId || !encryptedKey) throw new Error('roomId and encryptedKey required');
-      if (!joined.has(roomId)) throw new Error('join the room first');
-
-      const room = await Room.findById(roomId);
-      if (!room) throw new Error('room not found');
+      if (!roomId || !encryptedKey || typeof encryptedKey !== 'string') {
+        throw new Error('roomId and encryptedKey required');
+      }
+      const { room } = await verifyRoomKeyMember(roomId, socket.user.id, joined);
 
       upsertRoomKey(room, socket.user.id, encryptedKey);
       await room.save();

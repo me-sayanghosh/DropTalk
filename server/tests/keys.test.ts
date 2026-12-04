@@ -197,4 +197,27 @@ describe('Keys API (/api/rooms/:roomId/keys)', () => {
     expect(allRes.body.keys.length).toBe(1);
     expect(allRes.body.keys[0].user).toBe(bob._id.toString());
   });
+
+  test('POST with invalid or non-member targetUserId is rejected', async () => {
+    const room = await Room.create({
+      name: 'Key Room Target Guard',
+      isDirectMessage: false,
+      createdBy: alice._id,
+      members: [{ user: alice._id, role: 'owner' }],
+    });
+
+    const aliceToken = makeToken(alice);
+
+    const invalidTarget = await request('POST', `/api/rooms/${room._id}/keys`, aliceToken, {
+      encryptedKey: 'key_for_invalid',
+      targetUserId: 'not-an-id',
+    });
+    expect(invalidTarget.status).toBe(400);
+
+    const nonMemberTarget = await request('POST', `/api/rooms/${room._id}/keys`, aliceToken, {
+      encryptedKey: 'key_for_outsider',
+      targetUserId: charlie._id.toString(),
+    });
+    expect(nonMemberTarget.status).toBe(404);
+  });
 });

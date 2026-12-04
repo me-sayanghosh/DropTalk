@@ -5,7 +5,7 @@ const messageSchema = new mongoose.Schema(
     room: { type: mongoose.Schema.Types.ObjectId, ref: 'Room', required: true, index: true },
     sender: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     clientMsgId: { type: String, default: null },
-    text: { type: String, default: '', maxlength: 2000 },
+    text: { type: String, default: '', maxlength: 4000 },
     attachments: [
       {
         url: { type: String, required: true },
