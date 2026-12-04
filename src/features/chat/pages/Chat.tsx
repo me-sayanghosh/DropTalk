@@ -6,15 +6,14 @@ import { AnimatePresence, motion } from 'framer-motion';
 import useChat from '../hooks/useChat';
 import useDM from '../hooks/useDM';
 import {
-  Channels, MemberList, TypingIndicator, PresenceMap, ThreadPanel,
-  PendingRequests, MessageList, MessageInput,
+  Channels, TypingIndicator, ThreadPanel,
+  MessageList, MessageInput,
   DMPanel, DMChat, CreateChannelModal, UserProfileCard, ForwardModal, MessageSearchModal,
   PinnedMessagesModal, ChannelSettingsModal, QuickSwitcherModal, KeyboardShortcutsModal,
   CallLogsPanel, CallLogsMainView, ChannelMembersPage,
   WhatsAppShell,
 } from '../components';
 import { api } from '../../../shared/utils/api';
-import NotificationDrawer from '../../notifications/NotificationDrawer';
 import { useNotifications } from '../../notifications/useNotifications';
 import { useCall } from '../../../shared/context/CallContext';
 import { useTheme } from '../../../shared/hooks/useTheme';
@@ -90,7 +89,6 @@ export default function Chat() {
   const searchParams = useSearchParams();
 
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [showNotifDrawer, setShowNotifDrawer] = useState(false);
   const [selectedProfileUser, setSelectedProfileUser] = useState<User | null>(null);
   const [showSearchModal, setShowSearchModal] = useState(false);
   const [showPinnedModal, setShowPinnedModal] = useState(false);
@@ -263,7 +261,6 @@ export default function Chat() {
         selectRoom(targetRoom);
       }
     }
-    setShowNotifDrawer(false);
   }
 
   // Handle "Message Privately" clicked on a group message
@@ -950,18 +947,6 @@ export default function Chat() {
           </motion.div>
         </AnimatePresence>
       </main>
-
-      {/* Notification Drawer Modal */}
-      <NotificationDrawer
-        isOpen={showNotifDrawer}
-        onClose={() => setShowNotifDrawer(false)}
-        notifications={notifications}
-        unreadCount={unreadCount}
-        onMarkRead={markRead}
-        onMarkAllRead={markAllRead}
-        onClearAll={clearAllNotifications}
-        onSelectNotification={handleSelectNotification}
-      />
 
       {/* Create Channel Modal */}
       <AnimatePresence>

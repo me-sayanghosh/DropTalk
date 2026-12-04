@@ -1,8 +1,6 @@
 export { default as Channels } from './Channels';
-export { default as MemberList } from './MemberList';
 export { default as ThreadPanel } from './ThreadPanel';
 export { default as PendingRequests } from './PendingRequests';
-export { default as PresenceMap } from './PresenceMap';
 export { default as ScrollToBottom } from './ScrollToBottom';
 export { default as TypingIndicator } from './TypingIndicator';
 export { default as MessageList } from './MessageList';
