@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode, type TouchEvent } from 'react';
 import {
   SmilePlus,
   Reply,
@@ -15,23 +15,51 @@ import { getMediaUrl } from '../../../shared/utils';
 import { MessageSkeleton } from '../../../shared/components/ui/SkeletonLoaders';
 import { useAuth } from '../../../shared/context/AuthContext';
 import VoiceNoteBubble from './VoiceNoteBubble';
+import type { Attachment, Message, RoomMember } from '../../../types';
 
-/**
- * Parse message text and highlight @username mentions.
- * @param text - raw message text
- * @param myUsername - the current user's username (for self-highlight)
- * @param membersMap - { id: username } lookup
- */
+interface LightboxData {
+  url: string;
+  filename: string;
+}
+
+export interface ReplyToInfo {
+  id?: string;
+  senderUsername?: string;
+  text?: string;
+}
+
+export interface MessageListProps {
+  messages: Message[];
+  meId?: string;
+  onDelete?: (messageId: string) => void;
+  onDeleteForMe?: (messageId: string) => void;
+  members?: RoomMember[];
+  onRead?: (messageId: string) => void;
+  readReceipts?: Record<string, string>;
+  onlineUserIds?: string[];
+  onOpenThread?: (msg: Message) => void;
+  onReact?: (messageId: string, emoji: string) => void;
+  threadCounts?: Record<string, number>;
+  onReply?: (msg: Message) => void;
+  replyToData?: Record<string, ReplyToInfo>;
+  membersMap?: Record<string, string>;
+  onDMUser?: (userId: string, username?: string) => void;
+  onEdit?: (messageId: string, newText: string) => void;
+  onPin?: (messageId: string) => void;
+  onUnpin?: (messageId: string) => void;
+  onOpenForward?: (msg: Message) => void;
+  pinnedMessages?: string[];
+  loading?: boolean;
+}
+
 function renderMentions(text: string, myUsername: string, membersMap: Record<string, string>): ReactNode {
   if (!text) return null;
-  // Build a reverse map: username -> id
   const byUsername: Record<string, string> = {};
   for (const [id, uname] of Object.entries(membersMap || {})) {
-    byUsername[(uname as string).toLowerCase()] = id;
+    byUsername[uname.toLowerCase()] = id;
   }
 
-  const parts = text.split(/(@\w+)/g);
-  return parts.map((part, i) => {
+  return text.split(/(@\w+)/g).map((part, i) => {
     if (part.startsWith('@')) {
       const uname = part.slice(1).toLowerCase();
       if (byUsername[uname] !== undefined || uname === myUsername?.toLowerCase()) {
@@ -47,25 +75,22 @@ function renderMentions(text: string, myUsername: string, membersMap: Record<str
   });
 }
 
-/**
- * Render message media attachments (images, video, audio, documents).
- */
-function renderAttachments(attachments, setLightboxData) {
+function formatFileSize(bytes?: number): string {
+  if (!bytes) return '';
+  const k = 1024;
+  const sizes = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
+}
+
+function getDocExtension(filename?: string): string {
+  if (!filename) return 'FILE';
+  const ext = (filename.split('.').pop() || 'FILE').toUpperCase();
+  return ext.length <= 4 ? ext : 'FILE';
+}
+
+function renderAttachments(attachments: Attachment[] | undefined, setLightboxData: (data: LightboxData) => void) {
   if (!attachments || attachments.length === 0) return null;
-
-  function formatSize(bytes) {
-    if (!bytes) return '';
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-  }
-
-  function getDocExtension(filename) {
-    if (!filename) return 'FILE';
-    const ext = filename.split('.').pop().toUpperCase();
-    return ext.length <= 4 ? ext : 'FILE';
-  }
 
   return (
     <div className="msg-attachments">
@@ -109,7 +134,6 @@ function renderAttachments(attachments, setLightboxData) {
           );
         }
 
-        // Document / File Card
         const extTag = getDocExtension(fileName);
         return (
           <a
@@ -123,7 +147,7 @@ function renderAttachments(attachments, setLightboxData) {
             <div className={`doc-badge ext-${extTag.toLowerCase()}`}>{extTag}</div>
             <div className="doc-info">
               <span className="doc-name" title={fileName}>{fileName}</span>
-              <span className="doc-size">{formatSize(att.size)}</span>
+              <span className="doc-size">{formatFileSize(att.size)}</span>
             </div>
             <div className="doc-download-icon" title="Download File">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
@@ -143,21 +167,21 @@ export default function MessageList({
   messages, meId, onDelete, onDeleteForMe, members, onRead, readReceipts,
   onlineUserIds, onOpenThread, onReact, threadCounts, onReply, replyToData, membersMap, onDMUser,
   onEdit, onPin, onUnpin, onOpenForward, pinnedMessages = [], loading = false,
-}) {
+}: MessageListProps) {
   const { user } = useAuth();
-  const lastReadRef = useRef(null);
-  const [contextMenuFor, setContextMenuFor] = useState(null);
+  const lastReadRef = useRef<string | null>(null);
+  const [contextMenuFor, setContextMenuFor] = useState<string | null>(null);
   const [menuPos, setMenuPos] = useState({ x: 0, y: 0 });
-  const [toast, setToast] = useState(null);
-  const [lightboxData, setLightboxData] = useState(null); // { url, filename }
-  const [editingId, setEditingId] = useState(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [lightboxData, setLightboxData] = useState<LightboxData | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
-  const [activeReactionTrayId, setActiveReactionTrayId] = useState(null);
-  const [copiedMsgId, setCopiedMsgId] = useState(null);
-  const ctxMenuRef = useRef(null);
-  const toastTimerRef = useRef(null);
+  const [activeReactionTrayId, setActiveReactionTrayId] = useState<string | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  function showToast(text) {
+  function showToast(text: string) {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast(text);
     toastTimerRef.current = setTimeout(() => setToast(null), 2000);
@@ -166,23 +190,21 @@ export default function MessageList({
   useEffect(() => {
     if (messages.length > 0 && onRead) {
       const lastMsg = messages[messages.length - 1];
-      if (lastMsg.senderId !== meId) {
-        if (lastReadRef.current !== lastMsg.id) {
-          lastReadRef.current = lastMsg.id;
-          onRead(lastMsg.id);
-        }
+      if (lastMsg.senderId !== meId && lastReadRef.current !== lastMsg.id) {
+        lastReadRef.current = lastMsg.id;
+        onRead(lastMsg.id);
       }
     }
   }, [messages, meId, onRead]);
 
   useEffect(() => {
     if (!contextMenuFor) return;
-    function handleGlobalClick(e) {
-      if (ctxMenuRef.current && !ctxMenuRef.current.contains(e.target)) {
+    function handleGlobalClick(e: globalThis.MouseEvent) {
+      if (ctxMenuRef.current && !ctxMenuRef.current.contains(e.target as Node)) {
         setContextMenuFor(null);
       }
     }
-    function handleEscape(e) {
+    function handleEscape(e: KeyboardEvent) {
       if (e.key === 'Escape') setContextMenuFor(null);
     }
     document.addEventListener('mousedown', handleGlobalClick);
@@ -195,12 +217,13 @@ export default function MessageList({
 
   useEffect(() => {
     if (!activeReactionTrayId) return;
-    function handleTrayOutside(e) {
-      if (!e.target.closest('.msg-hover-reaction-tray') && !e.target.closest('.msg-hover-btn--react-toggle')) {
+    function handleTrayOutside(e: globalThis.MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('.msg-hover-reaction-tray') && !target?.closest('.msg-hover-btn--react-toggle')) {
         setActiveReactionTrayId(null);
       }
     }
-    function handleTrayEsc(e) {
+    function handleTrayEsc(e: KeyboardEvent) {
       if (e.key === 'Escape') setActiveReactionTrayId(null);
     }
     document.addEventListener('mousedown', handleTrayOutside);
@@ -211,13 +234,13 @@ export default function MessageList({
     };
   }, [activeReactionTrayId]);
 
-  function getMemberRole(userId) {
-    if (!members) return null;
+  function getMemberRole(userId?: string) {
+    if (!members || !userId) return null;
     const m = members.find((mem) => mem.user === userId);
     return m?.role || null;
   }
 
-  function getReadStatus(msg) {
+  function getReadStatus(msg: Message) {
     if (msg.senderId !== meId) return null;
     if (!readReceipts || !onlineUserIds) return 'sent';
     const onlineOthers = onlineUserIds.filter((id) => id !== meId);
@@ -239,41 +262,32 @@ export default function MessageList({
     return 'sent';
   }
 
-  function getSenderName(msg) {
-    if (msg.senderUsername) {
-      return msg.senderUsername;
-    }
-    if (msg.sender?.username) {
-      return msg.sender.username;
-    }
-    if (membersMap && msg.senderId && membersMap[msg.senderId]) {
-      return membersMap[msg.senderId];
-    }
+  function getSenderName(msg: Message) {
+    if (msg.senderUsername) return msg.senderUsername;
+    if (typeof msg.sender === 'object' && msg.sender?.username) return msg.sender.username;
+    if (membersMap && msg.senderId && membersMap[msg.senderId]) return membersMap[msg.senderId];
     return 'Unknown';
   }
 
-  function getReplyToSender(msg) {
+  function getReplyToSender(msg: Message) {
     if (!msg.replyTo) return '';
-    const data = replyToData?.[msg.replyTo];
-    return data?.senderUsername || 'Unknown';
+    return replyToData?.[msg.replyTo]?.senderUsername || 'Unknown';
   }
 
-  function getReplyToText(msg) {
+  function getReplyToText(msg: Message) {
     if (!msg.replyTo) return '';
-    const data = replyToData?.[msg.replyTo];
-    if (!data) return 'Original message unavailable';
-    const text = data.text;
+    const text = replyToData?.[msg.replyTo]?.text;
     if (!text) return 'Original message unavailable';
-    return text.length > 80 ? text.substring(0, 80) + '…' : text;
+    return text.length > 80 ? `${text.substring(0, 80)}…` : text;
   }
 
-  function openContextMenu(e, msg) {
+  function openContextMenu(e: MouseEvent<HTMLElement> | TouchEvent<HTMLElement>, msg: Message) {
     e.preventDefault();
     e.stopPropagation();
 
-    let rawX = e.clientX;
-    let rawY = e.clientY;
-    if (e.touches && e.touches.length > 0) {
+    let rawX = 'clientX' in e ? e.clientX : 0;
+    let rawY = 'clientY' in e ? e.clientY : 0;
+    if ('touches' in e && e.touches.length > 0) {
       rawX = e.touches[0].clientX;
       rawY = e.touches[0].clientY;
     }
@@ -292,15 +306,15 @@ export default function MessageList({
     const menuWidth = isMobile ? Math.min(250, window.innerWidth - 32) : 230;
     const menuHeight = 360;
 
-    const x = Math.max(12, Math.min(rawX, window.innerWidth - menuWidth - 12));
-    const y = Math.max(12, Math.min(rawY, window.innerHeight - menuHeight - 12));
-
-    setMenuPos({ x, y });
+    setMenuPos({
+      x: Math.max(12, Math.min(rawX, window.innerWidth - menuWidth - 12)),
+      y: Math.max(12, Math.min(rawY, window.innerHeight - menuHeight - 12)),
+    });
     setContextMenuFor(msg.id);
   }
 
   const topLevel = messages.filter((m) => !m.parentMessage);
-  let lastDateLabel = null;
+  let lastDateLabel: string | null = null;
 
   return (
     <div className="messages">
@@ -319,12 +333,15 @@ export default function MessageList({
         }
 
         const myIdStr = meId ? String(meId) : '';
+        const senderObj = typeof m.sender === 'object' && m.sender !== null ? m.sender : null;
         const senderIdStr = m.senderId
           ? String(m.senderId)
-          : m.sender?._id
-          ? String(m.sender._id)
-          : m.sender?.id
-          ? String(m.sender.id)
+          : senderObj?._id
+          ? String(senderObj._id)
+          : senderObj?.id
+          ? String(senderObj.id)
+          : typeof m.sender === 'string'
+          ? m.sender
           : '';
         const mine = !!(myIdStr && senderIdStr && myIdStr === senderIdStr);
         const who = getSenderName(m);
@@ -333,7 +350,7 @@ export default function MessageList({
         const replyCount = threadCounts?.[m.id] || 0;
         const isMod = senderRole === 'owner' || senderRole === 'moderator';
 
-        function handleQuickReact(emoji) {
+        function handleQuickReact(emoji: string) {
           onReact?.(m.id, emoji);
           setContextMenuFor(null);
         }

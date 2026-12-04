@@ -5,7 +5,7 @@ import { Reply, Forward, Trash2, X } from 'lucide-react';
 import { Message } from '../../../types';
 import MessageStatusTick from './MessageStatusTick';
 import VoiceNoteBubble from './VoiceNoteBubble';
-import { formatDateSeparator } from '../../../shared/utils/dateUtils';
+import { formatMessageTime } from '../../../shared/utils/dateUtils';
 
 interface MessageBubbleProps {
   message: Message;
@@ -17,7 +17,7 @@ interface MessageBubbleProps {
   onReact?: (msgId: string, emoji: string) => void;
   onDelete?: (msgId: string) => void;
   onDeleteForMe?: (msgId: string) => void;
-  onMediaClick?: (media: any) => void;
+  onMediaClick?: (media: { url: string; fileType?: string; filename?: string }) => void;
 }
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
@@ -37,21 +37,11 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const [showReactionBar, setShowReactionBar] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
 
-  const senderId = (message.senderId || (typeof message.sender === 'object' ? (message.sender as any)?.id : message.sender) || '').toString();
+  const senderObj = typeof message.sender === 'object' && message.sender !== null ? message.sender : null;
+  const senderId = (message.senderId || senderObj?.id || (typeof message.sender === 'string' ? message.sender : '')).toString();
   const isMe = senderId === meId?.toString();
-  const senderUsername = message.senderUsername || (typeof message.sender === 'object' ? (message.sender as any)?.username : '') || 'User';
-  const senderAvatar = typeof message.sender === 'object' ? (message.sender as any)?.profileImage : '';
-
-  const formatTime = (dateStr?: string) => {
-    if (!dateStr) return '';
-    const d = new Date(dateStr);
-    let h = d.getHours();
-    const m = d.getMinutes();
-    const ampm = h >= 12 ? 'pm' : 'am';
-    h = h % 12 || 12;
-    return `${h}:${m < 10 ? '0' : ''}${m} ${ampm}`;
-  };
-
+  const senderUsername = message.senderUsername || senderObj?.username || 'User';
+  const senderAvatar = senderObj?.profileImage || '';
   const status = message.status || message.deliveryStatus || 'sent';
 
   return (
@@ -184,7 +174,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 waveform={message.voiceWaveform || []}
                 senderAvatar={senderAvatar}
                 isMe={isMe}
-                timestamp={formatTime(message.createdAt)}
+                timestamp={formatMessageTime(message.createdAt)}
                 status={status}
                 readReceiptsEnabled={readReceiptsEnabled}
               />
@@ -303,7 +293,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 {/* Timestamp & Delivery Ticks */}
                 <span className="wa-msg-meta">
                   {message.edited && <span className="text-[0.65rem] italic mr-1">edited</span>}
-                  <span>{formatTime(message.createdAt)}</span>
+                  <span>{formatMessageTime(message.createdAt)}</span>
                   {isMe && <MessageStatusTick status={status} readReceiptsEnabled={readReceiptsEnabled} />}
                 </span>
               </>
