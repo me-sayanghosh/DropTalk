@@ -313,7 +313,7 @@ router.get('/me', requireAuth, async (req, res) => {
 
 router.get('/check-username/:username', requireAuth, async (req, res) => {
   try {
-    const clean = req.params.username?.trim();
+    const clean = String(req.params.username || '').trim();
     if (!clean) return res.status(400).json({ error: 'username required' });
     if (clean.length < USERNAME_MIN_LENGTH || clean.length > USERNAME_MAX_LENGTH) return res.json({ available: false });
     if (!USERNAME_REGEX.test(clean)) return res.json({ available: false });

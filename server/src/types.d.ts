@@ -2,27 +2,45 @@ import 'express';
 import 'socket.io';
 import 'mongoose';
 
+export interface AuthUserContext {
+  id: string;
+  username: string;
+  name?: string;
+  profileImage?: string;
+  avatar?: string;
+  publicKeyJwk?: unknown;
+  privacySettings?: {
+    showOnlineStatus?: boolean;
+    showProfilePicture?: boolean;
+    readReceipts?: boolean;
+    lastSeen?: string;
+    online?: string;
+    blockedUsers?: unknown[];
+  };
+}
+
 declare global {
   namespace Express {
     interface Request {
       user?: any;
+      room?: any;
+      roomMember?: any;
       file?: any;
       files?: any;
-      [key: string]: any;
     }
   }
 }
 
 declare module 'socket.io' {
   interface Socket {
-    user?: any;
+    user?: AuthUserContext;
   }
 }
 
 declare module 'mongoose' {
   interface Document {
-    toClient?: any;
-    toSummary?: any;
+    toClient?: (...args: any[]) => any;
+    toSummary?: (...args: any[]) => any;
     [key: string]: any;
   }
 }
