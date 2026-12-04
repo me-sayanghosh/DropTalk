@@ -252,3 +252,72 @@ describe('Google OAuth verification hardening', () => {
     }
   });
 });
+
+describe('Concurrent refresh atomicity, expired tokens & OTP lockout', () => {
+  test('concurrent refresh requests mint at most one new token pair', async () => {
+    const http = await import('node:http');
+    const postJson = (path, body) =>
+      new Promise((resolve, reject) => {
+        const data = JSON.stringify(body);
+        const r = http.default.request(`http://127.0.0.1:${server.address().port}${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+        }, (res) => {
+          let buf = '';
+          res.on('data', (c) => (buf += c));
+          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(buf) }));
+        });
+        r.on('error', reject);
+        r.write(data);
+        r.end();
+      });
+
+    const otp = '314159';
+    const otpHash = await bcrypt.hash(otp, 10);
+    await Otp.create({ email: 'race@test.com', otpHash, expiresAt: new Date(Date.now() + 600000) });
+
+    const verifyRes = await postJson('/api/auth/verify-otp', { email: 'race@test.com', otp });
+    expect(verifyRes.status).toBe(200);
+    const token = verifyRes.body.refreshToken;
+
+    const [r1, r2] = await Promise.all([
+      postJson('/api/auth/refresh', { refreshToken: token }),
+      postJson('/api/auth/refresh', { refreshToken: token }),
+    ]);
+    const statuses = [r1.status, r2.status].sort();
+    expect(statuses).toEqual([200, 401]);
+  });
+
+  test('verify-otp locks out after 5 invalid attempts and prevents further brute force', async () => {
+    const http = await import('node:http');
+    const postJson = (path, body) =>
+      new Promise((resolve, reject) => {
+        const data = JSON.stringify(body);
+        const r = http.default.request(`http://127.0.0.1:${server.address().port}${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+        }, (res) => {
+          let buf = '';
+          res.on('data', (c) => (buf += c));
+          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(buf) }));
+        });
+        r.on('error', reject);
+        r.write(data);
+        r.end();
+      });
+
+    const otpHash = await bcrypt.hash('112233', 10);
+    await Otp.create({ email: 'lockout@test.com', otpHash, expiresAt: new Date(Date.now() + 600000) });
+
+    for (let i = 0; i < 4; i++) {
+      const attempt = await postJson('/api/auth/verify-otp', { email: 'lockout@test.com', otp: '000000' });
+      expect(attempt.status).toBe(400);
+    }
+
+    const fifth = await postJson('/api/auth/verify-otp', { email: 'lockout@test.com', otp: '000000' });
+    expect(fifth.status).toBe(429);
+
+    const validAfterLockout = await postJson('/api/auth/verify-otp', { email: 'lockout@test.com', otp: '112233' });
+    expect(validAfterLockout.status).toBe(400);
+  });
+});

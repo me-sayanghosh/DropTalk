@@ -1,6 +1,6 @@
 import { io, Socket } from 'socket.io-client';
 import { SERVER_URL, STORAGE_KEYS } from './constants';
-import { api, getRefreshToken, setTokens } from './api';
+import { api, refreshAuthTokens } from './api';
 import type { Message } from '../../types';
 
 interface SocketAckResponse<T = Message> {
@@ -235,14 +235,10 @@ export function connectSocket(accessToken: string): Socket | null {
 
   socket.on('connect_error', async (err: Error) => {
     if (err.message === 'unauthorized' || err.message === 'user not found') {
-      const refreshToken = getRefreshToken();
-      if (!refreshToken) return;
       try {
-        const { data } = await api.post('/auth/refresh', { refreshToken });
-        if (data.error && data.error.includes('reuse detected')) return;
-        setTokens(data.accessToken, data.refreshToken);
+        const { accessToken } = await refreshAuthTokens();
         if (socket) {
-          (socket.auth as SocketAuthData).token = data.accessToken;
+          (socket.auth as SocketAuthData).token = accessToken;
           socket.disconnect().connect();
         }
       } catch {

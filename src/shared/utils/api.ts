@@ -13,19 +13,7 @@ api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   return config;
 });
 
-let isRefreshing = false;
-let failedQueue: Array<{
-  resolve: (value?: string | PromiseLike<string>) => void;
-  reject: (reason?: unknown) => void;
-}> = [];
-
-function processQueue(error: unknown, token: string | null = null) {
-  failedQueue.forEach((prom) => {
-    if (error) prom.reject(error);
-    else prom.resolve(token || undefined);
-  });
-  failedQueue = [];
-}
+let inFlightRefreshPromise: Promise<{ accessToken: string; refreshToken: string }> | null = null;
 
 function hardLogout() {
   if (typeof window !== 'undefined') {
@@ -40,12 +28,50 @@ function hardLogout() {
   }
 }
 
+/**
+ * Performs a single-flight refresh token exchange shared across HTTP and Socket.IO
+ * so overlapping 401s never replay an already-rotated single-use refresh token.
+ */
+export async function refreshAuthTokens(): Promise<{ accessToken: string; refreshToken: string }> {
+  if (inFlightRefreshPromise) return inFlightRefreshPromise;
+
+  const refreshToken = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEYS.REFRESH_TOKEN) : null;
+  if (!refreshToken) {
+    throw new Error('No refresh token available');
+  }
+
+  inFlightRefreshPromise = axios
+    .post<{ accessToken: string; refreshToken: string; error?: string }>(`${API_BASE}/auth/refresh`, {
+      refreshToken,
+    })
+    .then(({ data }) => {
+      if (data.error && data.error.includes('reuse detected')) {
+        hardLogout();
+        throw new Error(data.error);
+      }
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(STORAGE_KEYS.ACCESS_TOKEN, data.accessToken);
+        localStorage.setItem(STORAGE_KEYS.REFRESH_TOKEN, data.refreshToken);
+      }
+      return { accessToken: data.accessToken, refreshToken: data.refreshToken };
+    })
+    .catch((err) => {
+      hardLogout();
+      throw err;
+    })
+    .finally(() => {
+      inFlightRefreshPromise = null;
+    });
+
+  return inFlightRefreshPromise;
+}
+
 api.interceptors.response.use(
   (response) => response,
   async (error: AxiosError<{ error?: string }>) => {
     const originalRequest = error.config as InternalAxiosRequestConfig & { _retry?: boolean };
 
-    if (error.response?.status === 401 && !originalRequest._retry) {
+    if (error.response?.status === 401 && !originalRequest?._retry) {
       const errMsg = error.response?.data?.error || '';
 
       if (errMsg.includes('reuse detected')) {
@@ -53,49 +79,15 @@ api.interceptors.response.use(
         return Promise.reject(error);
       }
 
-      if (isRefreshing) {
-        return new Promise<string>((resolve, reject) => {
-          failedQueue.push({ resolve, reject });
-        })
-          .then((token) => {
-            originalRequest.headers.Authorization = `Bearer ${token}`;
-            return api(originalRequest);
-          })
-          .catch((err) => Promise.reject(err));
-      }
-
-      originalRequest._retry = true;
-      isRefreshing = true;
-
       const refreshToken = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEYS.REFRESH_TOKEN) : null;
       if (!refreshToken) {
-        isRefreshing = false;
         return Promise.reject(error);
       }
 
-      try {
-        const { data } = await axios.post(`${API_BASE}/auth/refresh`, { refreshToken });
-
-        if (data.error && data.error.includes('reuse detected')) {
-          processQueue(new Error(data.error), null);
-          hardLogout();
-          return Promise.reject(error);
-        }
-
-        if (typeof window !== 'undefined') {
-          localStorage.setItem(STORAGE_KEYS.ACCESS_TOKEN, data.accessToken);
-          localStorage.setItem(STORAGE_KEYS.REFRESH_TOKEN, data.refreshToken);
-        }
-        processQueue(null, data.accessToken);
-        originalRequest.headers.Authorization = `Bearer ${data.accessToken}`;
-        return api(originalRequest);
-      } catch (refreshError: unknown) {
-        processQueue(refreshError, null);
-        hardLogout();
-        return Promise.reject(refreshError);
-      } finally {
-        isRefreshing = false;
-      }
+      originalRequest._retry = true;
+      const { accessToken } = await refreshAuthTokens();
+      originalRequest.headers.Authorization = `Bearer ${accessToken}`;
+      return api(originalRequest);
     }
 
     return Promise.reject(error);

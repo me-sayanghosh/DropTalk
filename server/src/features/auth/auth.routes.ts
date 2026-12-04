@@ -1,4 +1,5 @@
 import { Router, type Response } from 'express';
+import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import jwt, { type SignOptions } from 'jsonwebtoken';
@@ -52,8 +53,10 @@ async function storeRefreshToken(
   const expiresAt = getRefreshExpiry();
   await User.findByIdAndUpdate(userId, {
     $push: {
-      refreshTokens: { token, family, createdAt: new Date(), expiresAt },
-      ...(family ? { revokedTokens: { token, revokedAt: new Date(), family } } : {}),
+      refreshTokens: {
+        $each: [{ token, family, createdAt: new Date(), expiresAt }],
+        $slice: -20,
+      },
     },
   });
   return expiresAt;
@@ -162,7 +165,7 @@ router.post('/send-otp', async (req, res) => {
       return res.status(400).json({ error: 'Invalid email address format' });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = crypto.randomInt(100000, 1000000).toString();
     const otpHash = await bcrypt.hash(otp, 10);
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
@@ -173,6 +176,10 @@ router.post('/send-otp', async (req, res) => {
       await sendOtpEmail(cleanEmail, otp);
     } catch (mailErr) {
       console.error('[Mailer Warning]', getErrorMessage(mailErr));
+      if (process.env.NODE_ENV === 'production' && (process.env.SMTP_HOST || process.env.SMTP_USER)) {
+        await Otp.deleteMany({ email: cleanEmail });
+        return res.status(503).json({ error: 'Unable to deliver verification email. Please try again.' });
+      }
     }
 
     return res.json({
@@ -187,7 +194,7 @@ router.post('/send-otp', async (req, res) => {
 router.post('/verify-otp', async (req, res) => {
   try {
     const { email, otp } = req.body || {};
-    if (!email || !otp) {
+    if (!email || typeof email !== 'string' || !otp || (typeof otp !== 'string' && typeof otp !== 'number')) {
       return res.status(400).json({ error: 'Email and verification code are required' });
     }
 
@@ -204,8 +211,22 @@ router.post('/verify-otp', async (req, res) => {
       return res.status(400).json({ error: 'Verification code has expired. Please request a new one.' });
     }
 
+    if ((otpRecord.attempts || 0) >= 5) {
+      await Otp.deleteMany({ email: cleanEmail });
+      return res.status(429).json({ error: 'Too many invalid attempts. Please request a new verification code.' });
+    }
+
     const isValid = await bcrypt.compare(cleanOtp, otpRecord.otpHash);
     if (!isValid) {
+      const updated = await Otp.findByIdAndUpdate(
+        otpRecord._id,
+        { $inc: { attempts: 1 } },
+        { new: true },
+      );
+      if ((updated?.attempts || 0) >= 5) {
+        await Otp.deleteMany({ email: cleanEmail });
+        return res.status(429).json({ error: 'Too many invalid attempts. Please request a new verification code.' });
+      }
       return res.status(400).json({ error: 'Incorrect verification code. Please check and try again.' });
     }
 
@@ -304,22 +325,39 @@ router.post('/google-direct', async (req, res) => {
 router.post('/refresh', async (req, res) => {
   try {
     const { refreshToken } = req.body || {};
-    if (!refreshToken) return res.status(400).json({ error: 'refreshToken required' });
+    if (!refreshToken || typeof refreshToken !== 'string') {
+      return res.status(400).json({ error: 'refreshToken required' });
+    }
 
-    const user = await User.findOne({ 'refreshTokens.token': refreshToken });
-    if (user) {
-      const stored = user.refreshTokens.find((rt) => rt.token === refreshToken);
+    const preUser = await User.findOneAndUpdate(
+      { 'refreshTokens.token': refreshToken },
+      { $pull: { refreshTokens: { token: refreshToken } } },
+      { new: false },
+    );
+
+    if (preUser) {
+      const stored = preUser.refreshTokens.find((rt) => rt.token === refreshToken);
       if (!stored || new Date() > stored.expiresAt) {
-        await removeRefreshToken(user._id, refreshToken);
         return res.status(401).json({ error: 'refresh token expired' });
       }
 
       const family = stored.family || refreshToken.slice(0, 8);
-      await removeRefreshToken(user._id, refreshToken);
-
-      const newAccessToken = signAccessToken(user);
+      const newAccessToken = signAccessToken(preUser);
       const newRefreshToken = signRefreshToken();
-      await storeRefreshToken(user._id, newRefreshToken, family);
+      const expiresAt = getRefreshExpiry();
+
+      await User.findByIdAndUpdate(preUser._id, {
+        $push: {
+          refreshTokens: {
+            $each: [{ token: newRefreshToken, family, createdAt: new Date(), expiresAt }],
+            $slice: -20,
+          },
+          revokedTokens: {
+            $each: [{ token: refreshToken, revokedAt: new Date(), family }],
+            $slice: -100,
+          },
+        },
+      });
 
       return res.json({ accessToken: newAccessToken, refreshToken: newRefreshToken });
     }
