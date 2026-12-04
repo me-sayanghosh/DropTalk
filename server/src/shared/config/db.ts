@@ -1,15 +1,27 @@
 import mongoose from 'mongoose';
 
-let memoryServer: any = null;
+interface MemoryServerHandle {
+  getUri(): string;
+  stop(): Promise<void>;
+}
+
+let memoryServer: MemoryServerHandle | null = null;
 let cachedConnectionPromise: Promise<typeof mongoose> | null = null;
 
+function maskMongoUri(uri?: string): string {
+  if (!uri) return 'default URI';
+  return uri.replace(/:\/\/([^:@/]+):([^@/]+)@/, '://$1:***@');
+}
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export async function connectDB(uri?: string): Promise<typeof mongoose> {
-  // If already connected
   if (mongoose.connection && mongoose.connection.readyState === 1) {
     return mongoose;
   }
 
-  // If a connection attempt is in-flight, return the existing promise
   if (cachedConnectionPromise) {
     return cachedConnectionPromise;
   }
@@ -34,11 +46,11 @@ export async function connectDB(uri?: string): Promise<typeof mongoose> {
         return mongoose;
       }
       throw new Error('No MongoDB URI provided');
-    } catch (err: any) {
+    } catch (err: unknown) {
       cachedConnectionPromise = null;
-      console.warn(`[db] could not connect to ${targetUri || 'default URI'}: ${err.message}`);
+      console.warn(`[db] could not connect to ${maskMongoUri(targetUri)}: ${getErrorMessage(err)}`);
 
-      // In production or Vercel serverless functions, fail fast so the caller receives the real Atlas error
+      // Fail fast in production/serverless so callers receive the real connection error
       if (isServerlessOrProd) {
         throw err;
       }
@@ -47,14 +59,14 @@ export async function connectDB(uri?: string): Promise<typeof mongoose> {
       try {
         const pkg = 'mongodb-memory-server';
         const { MongoMemoryServer } = await import(/* webpackIgnore: true */ pkg);
-        memoryServer = await MongoMemoryServer.create();
-        const memUri = memoryServer.getUri();
+        const instance: MemoryServerHandle = await MongoMemoryServer.create();
+        memoryServer = instance;
+        const memUri = instance.getUri();
         await mongoose.connect(memUri, { bufferCommands: false });
         console.log(`[db] connected to in-memory MongoDB at ${memUri}`);
-        console.warn('[db] ⚠️  Data will NOT persist across restarts. Install MongoDB for persistence.');
         return mongoose;
-      } catch (fallbackErr: any) {
-        console.error('[db] in-memory fallback also failed:', fallbackErr.message);
+      } catch (fallbackErr: unknown) {
+        console.error('[db] in-memory fallback also failed:', getErrorMessage(fallbackErr));
         throw err;
       }
     }
@@ -63,7 +75,7 @@ export async function connectDB(uri?: string): Promise<typeof mongoose> {
   return cachedConnectionPromise;
 }
 
-export async function closeDB() {
+export async function closeDB(): Promise<void> {
   cachedConnectionPromise = null;
   await mongoose.disconnect();
   if (memoryServer) {
