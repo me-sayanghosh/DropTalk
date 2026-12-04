@@ -1,7 +1,7 @@
 import { Router, type Response } from 'express';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
-import jwt, { type JwtPayload, type SignOptions } from 'jsonwebtoken';
+import jwt, { type SignOptions } from 'jsonwebtoken';
 import { v4 as uuidv4 } from 'uuid';
 import { OAuth2Client } from 'google-auth-library';
 import { User } from './user.model';
@@ -228,33 +228,32 @@ router.post('/verify-otp', async (req, res) => {
 
 router.post('/google', async (req, res) => {
   try {
+    if (!process.env.GOOGLE_CLIENT_ID) {
+      return res.status(503).json({ error: 'Google OAuth is not configured on the server' });
+    }
     const { credential, idToken } = req.body || {};
     const token = credential || idToken;
-    if (!token) return res.status(400).json({ error: 'Google token required' });
-
-    let payload: JwtPayload | undefined;
-    if (process.env.GOOGLE_CLIENT_ID) {
-      const ticket = await googleClient.verifyIdToken({
-        idToken: token,
-        audience: process.env.GOOGLE_CLIENT_ID,
-      });
-      payload = ticket.getPayload();
-    } else {
-      const decoded = jwt.decode(token);
-      if (!decoded || typeof decoded === 'string' || !decoded.email) {
-        throw new Error('Invalid Google Token');
-      }
-      payload = decoded;
+    if (!token || typeof token !== 'string') {
+      return res.status(400).json({ error: 'Google token required' });
     }
 
-    const email = typeof payload?.email === 'string' ? payload.email : '';
+    const ticket = await googleClient.verifyIdToken({
+      idToken: token,
+      audience: process.env.GOOGLE_CLIENT_ID,
+    });
+    const payload = ticket.getPayload();
+
+    if (!payload || payload.email_verified === false) {
+      return res.status(401).json({ error: 'Verified Google email is required' });
+    }
+    const email = typeof payload.email === 'string' ? payload.email : '';
     if (!email) return res.status(400).json({ error: 'Email missing from Google token' });
 
     const user = await upsertGoogleUser({
-      googleId: typeof payload?.sub === 'string' ? payload.sub : undefined,
+      googleId: typeof payload.sub === 'string' ? payload.sub : undefined,
       email,
-      name: typeof payload?.name === 'string' ? payload.name : undefined,
-      picture: typeof payload?.picture === 'string' ? payload.picture : undefined,
+      name: typeof payload.name === 'string' ? payload.name : undefined,
+      picture: typeof payload.picture === 'string' ? payload.picture : undefined,
     });
 
     return res.json(await issueAuthSession(user));
@@ -266,13 +265,39 @@ router.post('/google', async (req, res) => {
 
 router.post('/google-direct', async (req, res) => {
   try {
-    const { email, name, picture, googleId } = req.body || {};
-    if (!email) return res.status(400).json({ error: 'Email is required from Google account' });
+    const { accessToken } = req.body || {};
+    if (!accessToken || typeof accessToken !== 'string') {
+      return res.status(400).json({ error: 'Google accessToken is required' });
+    }
 
-    const user = await upsertGoogleUser({ googleId, email, name, picture });
+    const googleRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!googleRes.ok) {
+      return res.status(401).json({ error: 'Invalid or expired Google access token' });
+    }
+
+    const googleUser = (await googleRes.json()) as {
+      sub?: string;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      picture?: string;
+    };
+
+    if (!googleUser?.email || googleUser.email_verified === false) {
+      return res.status(401).json({ error: 'Verified Google account email is required' });
+    }
+
+    const user = await upsertGoogleUser({
+      googleId: typeof googleUser.sub === 'string' ? googleUser.sub : undefined,
+      email: googleUser.email,
+      name: typeof googleUser.name === 'string' ? googleUser.name : '',
+      picture: typeof googleUser.picture === 'string' ? googleUser.picture : '',
+    });
     return res.json(await issueAuthSession(user));
   } catch (err) {
-    return sendRouteError(res, 'google-direct', err, 'Google sign-in internal server error');
+    return sendRouteError(res, 'google-direct', err, 'Google sign-in failed');
   }
 });
 

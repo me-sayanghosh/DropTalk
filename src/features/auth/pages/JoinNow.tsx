@@ -16,6 +16,19 @@ const isRealGoogleId =
   !GOOGLE_CLIENT_ID.includes('dummy') &&
   !GOOGLE_CLIENT_ID.includes('example');
 
+function getPostAuthDestination(needsUsername?: boolean): string {
+  if (typeof window !== 'undefined') {
+    const redirectParam = new URLSearchParams(window.location.search).get('redirect') || '';
+    if (redirectParam.startsWith('/') && !redirectParam.startsWith('//')) {
+      if (needsUsername) {
+        return `/set-username?redirect=${encodeURIComponent(redirectParam)}`;
+      }
+      return redirectParam;
+    }
+  }
+  return needsUsername ? '/set-username' : '/chat';
+}
+
 function extractApiError(err: unknown, fallback: string): string {
   const axiosErr = err as { response?: { data?: { error?: string }; status?: number }; message?: string };
   if (axiosErr.response?.data?.error) return axiosErr.response.data.error;
@@ -59,29 +72,18 @@ export default function JoinNow() {
       setAuthSuccessLoading(true);
       setLoadingStatusText('VERIFYING GOOGLE ACCOUNT…');
       try {
-        const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-          headers: { Authorization: `Bearer ${tokenResponse.access_token}` },
-        });
-        const googleUser = await res.json();
-        if (!googleUser || !googleUser.email) {
-          throw new Error('Failed to retrieve profile details from Google account.');
+        if (!tokenResponse?.access_token) {
+          throw new Error('Failed to retrieve Google access token.');
         }
 
         setLoadingStatusText('INITIALIZING SECURE SESSION…');
         const { data } = await api.post('/auth/google-direct', {
-          email: googleUser.email,
-          name: googleUser.name || '',
-          picture: googleUser.picture || '',
-          googleId: googleUser.sub || '',
+          accessToken: tokenResponse.access_token,
         });
 
         setLoadingStatusText('LAUNCHING HOME CHAT…');
         login({ accessToken: data.accessToken, refreshToken: data.refreshToken, user: data.user });
-        if (data.user.needsUsername) {
-          router.push('/set-username');
-        } else {
-          router.push('/chat');
-        }
+        router.push(getPostAuthDestination(data.user.needsUsername));
       } catch (e: unknown) {
         setErr(extractApiError(e, 'Google sign-in failed on server'));
         setAuthSuccessLoading(false);
@@ -191,11 +193,7 @@ export default function JoinNow() {
 
       setLoadingStatusText('LAUNCHING HOME CHAT…');
       login({ accessToken: data.accessToken, refreshToken: data.refreshToken, user: data.user });
-      if (data.user.needsUsername) {
-        router.push('/set-username');
-      } else {
-        router.push('/chat');
-      }
+      router.push(getPostAuthDestination(data.user.needsUsername));
     } catch (e: unknown) {
       setErr(extractApiError(e, 'Verification failed'));
       setAuthSuccessLoading(false);

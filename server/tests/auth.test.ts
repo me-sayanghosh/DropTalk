@@ -192,3 +192,63 @@ describe('Refresh token reuse detection', () => {
     expect(useA.status).toBe(401);
   });
 });
+
+describe('Google OAuth verification hardening', () => {
+  test('google-direct rejects raw email payloads without a verified accessToken', async () => {
+    const http = await import('node:http');
+    const postJson = (path, body) =>
+      new Promise((resolve, reject) => {
+        const data = JSON.stringify(body);
+        const r = http.default.request(`http://127.0.0.1:${server.address().port}${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+        }, (res) => {
+          let buf = '';
+          res.on('data', (c) => (buf += c));
+          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(buf) }));
+        });
+        r.on('error', reject);
+        r.write(data);
+        r.end();
+      });
+
+    const spoofRes = await postJson('/api/auth/google-direct', {
+      email: 'victim@example.com',
+      name: 'Attacker',
+      googleId: 'fake-sub',
+    });
+    expect(spoofRes.status).toBe(400);
+    expect(spoofRes.body.accessToken).toBeUndefined();
+    expect(await User.findOne({ email: 'victim@example.com' })).toBeNull();
+  });
+
+  test('google rejects unverified unsigned JWT when GOOGLE_CLIENT_ID is unset', async () => {
+    const prevClientId = process.env.GOOGLE_CLIENT_ID;
+    delete process.env.GOOGLE_CLIENT_ID;
+    try {
+      const http = await import('node:http');
+      const postJson = (path, body) =>
+        new Promise((resolve, reject) => {
+          const data = JSON.stringify(body);
+          const r = http.default.request(`http://127.0.0.1:${server.address().port}${path}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+          }, (res) => {
+            let buf = '';
+            res.on('data', (c) => (buf += c));
+            res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(buf) }));
+          });
+          r.on('error', reject);
+          r.write(data);
+          r.end();
+        });
+
+      const forgedJwt = jwt.sign({ email: 'victim2@example.com', sub: '123' }, 'wrong-secret');
+      const res = await postJson('/api/auth/google', { credential: forgedJwt });
+      expect(res.status).toBe(503);
+      expect(await User.findOne({ email: 'victim2@example.com' })).toBeNull();
+    } finally {
+      if (prevClientId !== undefined) process.env.GOOGLE_CLIENT_ID = prevClientId;
+    }
+  });
+});
