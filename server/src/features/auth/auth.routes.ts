@@ -7,7 +7,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { OAuth2Client } from 'google-auth-library';
 import { User } from './user.model';
 import { Otp } from './otp.model';
-import { requireAuth } from '../../shared/middleware/auth';
+import { requireAuth, markUserRevoked } from '../../shared/middleware/auth';
 import { sendOtpEmail } from '../../shared/utils/mailer';
 import { TOKEN_EXPIRY, USERNAME_REGEX, USERNAME_MIN_LENGTH, USERNAME_MAX_LENGTH, getRuntimeJwtSecret } from '../../shared/utils/constants';
 import { parseExpiry, escapeRegex, generateAutoUsername, getErrorMessage } from '../../shared/utils/helpers';
@@ -432,6 +432,9 @@ router.put('/profile', requireAuth, async (req, res) => {
     }
 
     if (profileImage !== undefined) {
+      if (typeof profileImage !== 'string' || profileImage.length > 3_500_000) {
+        return res.status(400).json({ error: 'profileImage must be a valid image string under 2.5 MB' });
+      }
       update.profileImage = profileImage;
     }
 
@@ -478,29 +481,55 @@ router.get('/users/search', requireAuth, async (req, res) => {
     }
 
     const reg = new RegExp(escapeRegex(q), 'i');
+    const requesterId = req.user.id;
     const users = await User.find({
-      _id: { $ne: req.user.id },
-      $or: [{ username: reg }, { name: reg }, { email: reg }],
+      _id: { $ne: requesterId },
+      $or: [{ username: reg }, { name: reg }],
     })
       .select('username name profileImage customStatus privacySettings createdAt')
       .limit(20);
 
-    const requesterId = req.user.id;
+    const { Room } = await import('../rooms/room.model');
+    const acceptedDMs = await Room.find({
+      isDM: true,
+      dmStatus: 'accepted',
+      'members.user': requesterId,
+    })
+      .select('members.user')
+      .lean();
+    const contactIds = new Set<string>();
+    for (const dm of acceptedDMs) {
+      for (const m of dm.members || []) {
+        const uid = m.user?.toString();
+        if (uid && uid !== requesterId) contactIds.add(uid);
+      }
+    }
+
     const sanitizedUsers = users.map((u) => {
-      const client = u.toClient();
+      const uid = u._id.toString();
       const blockedMe = (u.privacySettings?.blockedUsers || []).some(
         (id) => id.toString() === requesterId,
       );
+      const isContact = contactIds.has(uid);
+      const photoSetting = u.privacySettings?.profilePhoto || 'everyone';
+      const aboutSetting = u.privacySettings?.about || 'everyone';
       const hideDP =
-        !u.privacySettings?.showProfilePicture ||
-        u.privacySettings?.profilePhoto === 'nobody' ||
+        u.privacySettings?.showProfilePicture === false ||
+        photoSetting === 'nobody' ||
+        (photoSetting === 'contacts' && !isContact) ||
         blockedMe;
-      const hideAbout = u.privacySettings?.about === 'nobody' || blockedMe;
+      const hideAbout =
+        aboutSetting === 'nobody' ||
+        (aboutSetting === 'contacts' && !isContact) ||
+        blockedMe;
 
       return {
-        ...client,
-        profileImage: hideDP ? '' : client.profileImage,
-        customStatus: hideAbout ? { emoji: '', text: '' } : client.customStatus,
+        id: uid,
+        username: u.username,
+        name: u.name || '',
+        profileImage: hideDP ? '' : u.profileImage || '',
+        customStatus: hideAbout ? { emoji: '', text: '' } : u.customStatus || { emoji: '', text: '' },
+        createdAt: u.createdAt,
       };
     });
 
@@ -591,9 +620,15 @@ router.put('/privacy-settings', requireAuth, async (req, res) => {
       update['privacySettings.disappearingTimer'] = disappearingTimer;
     }
     if (Array.isArray(blockedUsers)) {
-      update['privacySettings.blockedUsers'] = blockedUsers.filter(
-        (id): id is string => typeof id === 'string' && mongoose.Types.ObjectId.isValid(id),
+      const uniqueIds = new Set(
+        blockedUsers.filter(
+          (id): id is string =>
+            typeof id === 'string' &&
+            mongoose.Types.ObjectId.isValid(id) &&
+            id !== req.user.id,
+        ),
       );
+      update['privacySettings.blockedUsers'] = [...uniqueIds];
     }
 
     const user = await User.findByIdAndUpdate(req.user.id, { $set: update }, { new: true });
@@ -617,7 +652,10 @@ router.post('/block-user', requireAuth, async (req, res) => {
       }
       targetUser = await User.findById(targetUserId);
     } else if (targetUsername) {
-      targetUser = await User.findOne({ username: String(targetUsername).trim().replace(/^@/, '') });
+      const cleanName = String(targetUsername).trim().replace(/^@/, '');
+      if (cleanName) {
+        targetUser = await User.findOne({ username: new RegExp(`^${escapeRegex(cleanName)}$`, 'i') });
+      }
     }
 
     if (!targetUser) {
@@ -649,8 +687,11 @@ router.post('/unblock-user', requireAuth, async (req, res) => {
     const { targetUserId, targetUsername } = req.body || {};
     let targetId = targetUserId;
     if (!targetId && targetUsername) {
-      const u = await User.findOne({ username: String(targetUsername).trim().replace(/^@/, '') });
-      if (u) targetId = u._id.toString();
+      const cleanName = String(targetUsername).trim().replace(/^@/, '');
+      if (cleanName) {
+        const u = await User.findOne({ username: new RegExp(`^${escapeRegex(cleanName)}$`, 'i') });
+        if (u) targetId = u._id.toString();
+      }
     }
 
     if (!targetId || !mongoose.Types.ObjectId.isValid(targetId)) {
@@ -742,23 +783,46 @@ router.delete('/delete-account', requireAuth, async (req, res) => {
     const userId = req.user.id;
     const userObjectId = new mongoose.Types.ObjectId(userId);
     const { Room } = await import('../rooms/room.model');
+    const { Message } = await import('../messages/message.model');
     const { Notification } = await import('../notifications/notification.model');
 
-    await Room.deleteMany({
-      isDM: true,
-      'members.user': userObjectId,
-    });
+    const dmRooms = await Room.find({ isDM: true, 'members.user': userObjectId }).select('_id').lean();
+    const dmRoomIds = dmRooms.map((r) => r._id);
+    if (dmRoomIds.length > 0) {
+      await Message.deleteMany({ room: { $in: dmRoomIds } });
+      await Room.deleteMany({ _id: { $in: dmRoomIds } });
+    }
 
     await Room.updateMany(
-      { 'members.user': userObjectId },
+      {
+        $or: [
+          { 'members.user': userObjectId },
+          { 'bannedUsers.user': userObjectId },
+          { 'pendingRequests.user': userObjectId },
+        ],
+      },
       {
         $pull: {
           members: { user: userObjectId },
           encryptedKeys: { user: userObjectId },
           pendingRequests: { user: userObjectId },
+          bannedUsers: { user: userObjectId },
         },
       },
     );
+
+    const remainingRooms = await Room.find({
+      isDM: { $ne: true },
+      'members.0': { $exists: true },
+      'members.role': { $ne: 'owner' },
+    });
+    for (const r of remainingRooms) {
+      const nextOwner = r.members.find((m) => m.role === 'moderator') || r.members[0];
+      if (nextOwner) {
+        nextOwner.role = 'owner';
+        await r.save();
+      }
+    }
 
     await Notification.deleteMany({
       $or: [{ user: userObjectId }, { actor: userObjectId }],
@@ -775,6 +839,12 @@ router.delete('/delete-account', requireAuth, async (req, res) => {
     }
 
     await User.findByIdAndDelete(userId);
+    markUserRevoked(userId);
+
+    const io = getIO();
+    if (io) {
+      io.in(`user:${userId}`).disconnectSockets(true);
+    }
 
     try {
       const { decrementPresence } = await import('../presence/presence.service');

@@ -477,5 +477,29 @@ describe('WhatsApp Privacy & Security API', () => {
     // Verify pulled from bob's blocked users
     const updatedBob = await User.findById(bob._id);
     expect(updatedBob?.privacySettings.blockedUsers.some((id: any) => id.toString() === alice._id.toString())).toBe(false);
+
+    // Verify existing JWT access token is revoked after deletion
+    const postDeleteRes = await request('GET', '/api/auth/me', aliceToken);
+    expect(postDeleteRes.status).toBe(401);
+  });
+
+  test('GET /api/auth/users/search omits privacySettings/blockedUsers, ignores email queries, and hides contacts-only photo', async () => {
+    const aliceToken = makeToken(alice);
+
+    bob.profileImage = 'https://example.com/bob.png';
+    bob.privacySettings.profilePhoto = 'contacts';
+    bob.privacySettings.blockedUsers = [charlie._id];
+    await bob.save();
+
+    const byUsername = await request('GET', `/api/auth/users/search?q=${encodeURIComponent(bob.username)}`, aliceToken);
+    expect(byUsername.status).toBe(200);
+    expect(byUsername.body.users.length).toBe(1);
+    expect(byUsername.body.users[0].privacySettings).toBeUndefined();
+    expect(byUsername.body.users[0].email).toBeUndefined();
+    expect(byUsername.body.users[0].profileImage).toBe('');
+
+    const byEmail = await request('GET', `/api/auth/users/search?q=${encodeURIComponent(bob.email)}`, aliceToken);
+    expect(byEmail.status).toBe(200);
+    expect(byEmail.body.users.length).toBe(0);
   });
 });
