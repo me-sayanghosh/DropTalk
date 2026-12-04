@@ -1,6 +1,8 @@
-import { Server } from 'socket.io';
+import type http from 'node:http';
+import { Server, Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import { createAdapter } from '@socket.io/redis-adapter';
+import type Redis from 'ioredis';
 import { User } from '../../features/auth/user.model';
 import redis, { usingFallback as redisUsingFallback } from '../config/redis';
 import {
@@ -17,20 +19,21 @@ import { registerKeyHandlers } from '../../features/keys/keys.socket';
 import { registerWebRTCHandlers, cleanupWebRTCOnDisconnect } from './webrtc.socket';
 import { CORS_ORIGINS, JWT_SECRET } from '../utils/constants';
 
-let ioInstance = null;
+let ioInstance: Server | null = null;
 
-export function getIO() {
+export function getIO(): Server | null {
   return ioInstance;
 }
 
-export function attachSocket(httpServer) {
+export function attachSocket(httpServer: http.Server) {
   const io = new Server(httpServer, {
     cors: { origin: CORS_ORIGINS, credentials: true },
     pingInterval: 25000,
     pingTimeout: 20000,
   });
 
-  let pubClient, subClient;
+  let pubClient: Redis | undefined;
+  let subClient: Redis | undefined;
   if (!redisUsingFallback) {
     pubClient = redis.duplicate();
     subClient = redis.duplicate();
@@ -42,9 +45,9 @@ export function attachSocket(httpServer) {
 
   io.use(async (socket, next) => {
     try {
-      const token = socket.handshake.auth?.token;
+      const token = socket.handshake.auth?.token as string | undefined;
       if (!token) return next(new Error('missing token'));
-      const payload: any = jwt.verify(token, JWT_SECRET);
+      const payload = jwt.verify(token, JWT_SECRET) as { sub: string };
       const user = await User.findById(payload.sub);
       if (!user) return next(new Error('user not found'));
       socket.user = {
@@ -53,31 +56,32 @@ export function attachSocket(httpServer) {
         name: user.name || user.username,
         profileImage: user.profileImage || '',
         publicKeyJwk: socket.handshake.auth?.publicKeyJwk || null,
-        privacySettings: user.privacySettings || {},
+        privacySettings: (user.privacySettings || {}) as NonNullable<Socket['user']>['privacySettings'],
       };
       next();
-    } catch (err) {
+    } catch {
       next(new Error('unauthorized'));
     }
   });
 
-  io.on('connection', (socket: any) => {
+  io.on('connection', (socket: Socket) => {
+    const authUser = socket.user;
+    if (!authUser) return;
     const joined = new Set<string>();
 
-    // Join personal socket room so targeted events (mentions, DMs, notifications) work
-    socket.join(`user:${socket.user.id}`);
+    socket.join(`user:${authUser.id}`);
 
-    setPresence(socket.user.id, { status: 'online', currentRoom: null }).catch(() => {});
-    incrementPresence(socket.user.id, socket.id).catch(() => {});
-    const heartbeatInterval = startHeartbeat(socket.user.id, socket.id);
+    setPresence(authUser.id, { status: 'online', currentRoom: null }).catch(() => {});
+    incrementPresence(authUser.id, socket.id).catch(() => {});
+    const heartbeatInterval = startHeartbeat(authUser.id, socket.id);
 
-    const showOnline = socket.user.privacySettings?.showOnlineStatus !== false;
-    const onlineRule = socket.user.privacySettings?.online || 'everyone';
-    const lastSeenRule = socket.user.privacySettings?.lastSeen || 'everyone';
+    const showOnline = authUser.privacySettings?.showOnlineStatus !== false;
+    const onlineRule = authUser.privacySettings?.online || 'everyone';
+    const lastSeenRule = authUser.privacySettings?.lastSeen || 'everyone';
     const isOnlineHidden = !showOnline || (onlineRule === 'same_as_last_seen' && lastSeenRule === 'nobody');
 
     if (!isOnlineHidden) {
-      io.emit('presence:update', { userId: socket.user.id, status: 'online', currentRoom: null });
+      io.emit('presence:update', { userId: authUser.id, status: 'online', currentRoom: null });
     }
 
     registerRoomHandlers(socket, io, { joined });
@@ -91,18 +95,19 @@ export function attachSocket(httpServer) {
         clearInterval(heartbeatInterval);
         cleanupWebRTCOnDisconnect(socket, io);
         for (const roomId of joined) {
-          socket.to(roomId).emit('room:user-left', { roomId, userId: socket.user.id });
+          socket.to(roomId).emit('room:user-left', { roomId, userId: authUser.id });
         }
-        const remaining = await decrementPresence(socket.user.id, socket.id).catch(() => 0);
+        const remaining = await decrementPresence(authUser.id, socket.id).catch(() => 0);
         if (remaining === 0) {
           if (!isOnlineHidden) {
-            io.emit('presence:update', { userId: socket.user.id, status: 'offline', currentRoom: null });
+            io.emit('presence:update', { userId: authUser.id, status: 'offline', currentRoom: null });
           }
         } else {
-          clearUserCurrentRoom(socket.user.id).catch(() => {});
+          clearUserCurrentRoom(authUser.id).catch(() => {});
         }
-      } catch (err: any) {
-        console.error('[socket] disconnect error:', err.message);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('[socket] disconnect error:', msg);
       }
     });
   });
@@ -111,7 +116,7 @@ export function attachSocket(httpServer) {
 
   const close = () =>
     Promise.all([
-      new Promise((resolve) => io.close(resolve)),
+      new Promise<void>((resolve) => io.close(() => resolve())),
       pubClient ? pubClient.quit().catch(() => pubClient.disconnect()) : Promise.resolve(),
       subClient ? subClient.quit().catch(() => subClient.disconnect()) : Promise.resolve(),
     ]);

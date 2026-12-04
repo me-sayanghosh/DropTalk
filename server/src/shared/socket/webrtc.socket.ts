@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import type { Server, Socket } from 'socket.io';
 import { v4 as uuidv4 } from 'uuid';
 import { Room } from '../../features/rooms/room.model';
 import { User } from '../../features/auth/user.model';
@@ -25,6 +26,18 @@ export interface ActiveRoomCallSession {
   notifiedUsers: Set<string>;
 }
 
+type AckFn = (response: Record<string, unknown>) => void;
+
+interface RelayPayload {
+  toUserId?: string;
+  toSocketId?: string;
+  roomId?: string;
+  callId?: string;
+  offer?: Record<string, unknown>;
+  answer?: Record<string, unknown>;
+  candidate?: Record<string, unknown>;
+}
+
 const activeRoomCalls = new Map<string, ActiveRoomCallSession>();
 
 export function getActiveRoomCall(roomId?: string | null): ActiveRoomCallSession | null {
@@ -34,6 +47,10 @@ export function getActiveRoomCall(roomId?: string | null): ActiveRoomCallSession
 
 export function clearActiveRoomCalls(): void {
   activeRoomCalls.clear();
+}
+
+function getErrMessage(err: unknown, fallback = 'Unknown error'): string {
+  return err instanceof Error ? err.message : fallback;
 }
 
 function serializeParticipant(p: ActiveCallParticipant) {
@@ -61,11 +78,32 @@ function serializeRoomCall(session: ActiveRoomCallSession) {
   };
 }
 
-async function resolveRoomMembersForCall(room: any, io: any, roomId: string): Promise<Set<string>> {
-  const memberIds = new Set<string>();
-  const bannedIds = new Set<string>(
-    (room.bannedUsers || []).map((b: any) => b.user.toString())
+async function checkDirectBlockStatus(currentUserId: string, targetUserId: string): Promise<string | null> {
+  const [targetUser, currentUser] = await Promise.all([
+    User.findById(targetUserId).select('privacySettings.blockedUsers').lean(),
+    User.findById(currentUserId).select('privacySettings.blockedUsers').lean(),
+  ]);
+
+  const targetBlocked = (targetUser?.privacySettings?.blockedUsers || []).some(
+    (id) => id.toString() === currentUserId
   );
+  if (targetBlocked) return 'User is unavailable';
+
+  const selfBlocked = (currentUser?.privacySettings?.blockedUsers || []).some(
+    (id) => id.toString() === targetUserId
+  );
+  if (selfBlocked) return 'You have blocked this user';
+
+  return null;
+}
+
+async function resolveRoomMembersForCall(
+  room: { bannedUsers?: Array<{ user: mongoose.Types.ObjectId | string }>; members?: Array<{ user: mongoose.Types.ObjectId | string }> },
+  io: Server,
+  roomId: string
+): Promise<Set<string>> {
+  const memberIds = new Set<string>();
+  const bannedIds = new Set<string>((room.bannedUsers || []).map((b) => b.user.toString()));
 
   for (const m of room.members || []) {
     const id = m.user.toString();
@@ -74,22 +112,22 @@ async function resolveRoomMembersForCall(room: any, io: any, roomId: string): Pr
     }
   }
 
-  // Also include sockets currently viewing the room (e.g., public channels)
   try {
     const socketsInRoom = await io.in(roomId).fetchSockets();
     for (const s of socketsInRoom) {
-      if (s.user?.id && !bannedIds.has(s.user.id)) {
-        memberIds.add(s.user.id);
+      const sockUser = (s as unknown as Socket).user;
+      if (sockUser?.id && !bannedIds.has(sockUser.id)) {
+        memberIds.add(sockUser.id);
       }
     }
   } catch {
-    // ignore fetchSockets errors
+    // Adapter may not support fetchSockets
   }
 
   return memberIds;
 }
 
-function broadcastRoomCallUpdate(io: any, session: ActiveRoomCallSession) {
+function broadcastRoomCallUpdate(io: Server, session: ActiveRoomCallSession) {
   const payload = serializeRoomCall(session);
   for (const userId of session.notifiedUsers) {
     io.to(`user:${userId}`).emit('webrtc:room-call-active', payload);
@@ -100,7 +138,7 @@ function broadcastRoomCallUpdate(io: any, session: ActiveRoomCallSession) {
   io.to(session.roomId).emit('webrtc:room-call-active', payload);
 }
 
-function broadcastRoomCallEnded(io: any, session: ActiveRoomCallSession) {
+function broadcastRoomCallEnded(io: Server, session: ActiveRoomCallSession) {
   const payload = { callId: session.callId, roomId: session.roomId };
   for (const userId of session.notifiedUsers) {
     io.to(`user:${userId}`).emit('webrtc:room-call-ended', payload);
@@ -111,9 +149,9 @@ function broadcastRoomCallEnded(io: any, session: ActiveRoomCallSession) {
   io.to(session.roomId).emit('webrtc:room-call-ended', payload);
 }
 
-function removeParticipantFromRoomCall(socket: any, io: any, roomId: string): boolean {
+function removeParticipantFromRoomCall(socket: Socket, io: Server, roomId: string): boolean {
   const session = activeRoomCalls.get(roomId);
-  if (!session) return false;
+  if (!session || !socket.user) return false;
 
   const userId = socket.user.id;
   const existing = session.participants.get(userId);
@@ -141,12 +179,13 @@ function removeParticipantFromRoomCall(socket: any, io: any, roomId: string): bo
 }
 
 function joinParticipantToSession(
-  socket: any,
-  io: any,
+  socket: Socket,
+  io: Server,
   session: ActiveRoomCallSession,
   isMuted = false,
   isVideoOff = false
 ) {
+  if (!socket.user) return;
   const userId = socket.user.id;
   const existingPeers = [...session.participants.values()]
     .filter((p) => p.userId !== userId)
@@ -165,7 +204,6 @@ function joinParticipantToSession(
 
   session.participants.set(userId, selfParticipant);
 
-  // Send existing active participants to the joiner so joiner initiates offers
   socket.emit('webrtc:call-participants', {
     callId: session.callId,
     roomId: session.roomId,
@@ -174,7 +212,6 @@ function joinParticipantToSession(
     participants: existingPeers,
   });
 
-  // Notify existing active participants about the new joiner
   for (const peer of session.participants.values()) {
     if (peer.userId !== userId) {
       io.to(peer.socketId).emit('webrtc:participant-joined', {
@@ -185,7 +222,6 @@ function joinParticipantToSession(
     }
   }
 
-  // Dismiss incoming ring banner on the user's other open tabs/devices
   socket.to(`user:${userId}`).emit('webrtc:call-handled', {
     callId: session.callId,
     roomId: session.roomId,
@@ -195,10 +231,59 @@ function joinParticipantToSession(
   broadcastRoomCallUpdate(io, session);
 }
 
-/**
- * Clean up any active group call participation when a socket disconnects.
- */
-export function cleanupWebRTCOnDisconnect(socket: any, io: any): void {
+function relaySignalingMessage(
+  socket: Socket,
+  io: Server,
+  eventName: 'webrtc:offer' | 'webrtc:answer' | 'webrtc:ice-candidate',
+  fieldKey: 'offer' | 'answer' | 'candidate',
+  data: RelayPayload | undefined,
+  ack?: AckFn
+) {
+  try {
+    if (!data || typeof data !== 'object') {
+      ack?.({ ok: false, error: 'Invalid payload' });
+      return;
+    }
+    const signalObj = data[fieldKey];
+    if (!signalObj || typeof signalObj !== 'object') {
+      ack?.({ ok: false, error: `Valid ${fieldKey} object is required` });
+      return;
+    }
+    const { toUserId, toSocketId, roomId, callId } = data;
+    if (!toUserId && !roomId) {
+      ack?.({ ok: false, error: 'toUserId or roomId is required' });
+      return;
+    }
+
+    const payload: Record<string, unknown> = {
+      callId: callId || null,
+      fromUserId: socket.user?.id,
+      fromSocketId: socket.id,
+      [fieldKey]: signalObj,
+      roomId: roomId || null,
+    };
+
+    if (eventName === 'webrtc:offer') {
+      payload.fromUsername = socket.user?.name || socket.user?.username;
+      payload.profileImage = socket.user?.profileImage || '';
+    }
+
+    if (toSocketId) {
+      io.to(toSocketId).emit(eventName, payload);
+    } else if (toUserId) {
+      io.to(`user:${toUserId}`).emit(eventName, payload);
+    } else if (roomId) {
+      socket.to(roomId).emit(eventName, payload);
+    }
+    ack?.({ ok: true });
+  } catch (err: unknown) {
+    const msg = getErrMessage(err, 'Signal relay failed');
+    console.warn(`[${eventName}] signal error:`, msg);
+    ack?.({ ok: false, error: msg });
+  }
+}
+
+export function cleanupWebRTCOnDisconnect(socket: Socket, io: Server): void {
   if (!socket?.user?.id) return;
   for (const [roomId, session] of activeRoomCalls.entries()) {
     const participant = session.participants.get(socket.user.id);
@@ -208,519 +293,375 @@ export function cleanupWebRTCOnDisconnect(socket: any, io: any): void {
   }
 }
 
-/**
- * WebRTC Signaling Socket Handlers
- */
-export function registerWebRTCHandlers(socket: any, io: any) {
-  // Query active calls for all rooms the user belongs to (useful on connect/reconnect)
-  socket.on('webrtc:active-calls', async (_payload: any, ack?: any) => {
+export function registerWebRTCHandlers(socket: Socket, io: Server) {
+  socket.on('webrtc:active-calls', async (_payload: unknown, ack?: AckFn) => {
     try {
-      const calls: any[] = [];
-      for (const session of activeRoomCalls.values()) {
-        if (session.notifiedUsers.has(socket.user.id) || session.participants.has(socket.user.id)) {
-          calls.push(serializeRoomCall(session));
-        }
-      }
-      ack?.({ ok: true, calls });
-    } catch (err: any) {
-      ack?.({ ok: false, error: err.message, calls: [] });
-    }
-  });
-
-  // Initiate a call to a target user or room
-  socket.on('webrtc:call-initiate', async ({ targetUserId, roomId, isVideo }: any = {}, ack?: any) => {
-    try {
-      if (!targetUserId && !roomId) throw new Error('targetUserId or roomId required');
-
-      const callerId = socket.user.id;
-      const callerName = socket.user.name || socket.user.username;
-      const callerImage = socket.user.profileImage || socket.user.avatar || null;
-
-      let effectiveTargetUserId = targetUserId || null;
-      let roomDoc: any = null;
-
-      if (roomId && mongoose.Types.ObjectId.isValid(roomId)) {
-        roomDoc = await Room.findById(roomId).lean();
-        if (!effectiveTargetUserId && roomDoc?.isDM) {
-          const partner = (roomDoc.members || []).find((m: any) => m.user.toString() !== callerId);
-          if (partner) {
-            effectiveTargetUserId = partner.user.toString();
+      const userId = socket.user?.id;
+      const calls: ReturnType<typeof serializeRoomCall>[] = [];
+      if (userId) {
+        for (const session of activeRoomCalls.values()) {
+          if (session.notifiedUsers.has(userId) || session.participants.has(userId)) {
+            calls.push(serializeRoomCall(session));
           }
         }
       }
+      ack?.({ ok: true, calls });
+    } catch (err: unknown) {
+      ack?.({ ok: false, error: getErrMessage(err), calls: [] });
+    }
+  });
 
-      // 1-on-1 / DM Direct Call
-      if (effectiveTargetUserId) {
-        const [targetUser, callerUser]: any[] = await Promise.all([
-          User.findById(effectiveTargetUserId).lean(),
-          User.findById(callerId).lean(),
-        ]);
+  socket.on(
+    'webrtc:call-initiate',
+    async ({ targetUserId, roomId, isVideo }: { targetUserId?: string; roomId?: string; isVideo?: boolean } = {}, ack?: AckFn) => {
+      try {
+        if (!socket.user) throw new Error('Unauthorized');
+        if (!targetUserId && !roomId) throw new Error('targetUserId or roomId required');
 
-        if (
-          targetUser &&
-          (targetUser.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === callerId
-          )
-        ) {
-          return ack?.({ ok: false, error: 'User is unavailable' });
+        const callerId = socket.user.id;
+        const callerName = socket.user.name || socket.user.username;
+        const callerImage = socket.user.profileImage || socket.user.avatar || null;
+
+        let effectiveTargetUserId = targetUserId || null;
+        const roomDoc = roomId && mongoose.Types.ObjectId.isValid(roomId) ? await Room.findById(roomId).lean() : null;
+
+        if (!effectiveTargetUserId && roomDoc?.isDM) {
+          const partner = (roomDoc.members || []).find((m) => m.user.toString() !== callerId);
+          if (partner) effectiveTargetUserId = partner.user.toString();
         }
 
-        if (
-          callerUser &&
-          (callerUser.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === effectiveTargetUserId
-          )
-        ) {
-          return ack?.({ ok: false, error: 'You have blocked this user' });
+        if (effectiveTargetUserId) {
+          const blockError = await checkDirectBlockStatus(callerId, effectiveTargetUserId);
+          if (blockError) return ack?.({ ok: false, error: blockError });
+
+          const callId = uuidv4();
+          io.to(`user:${effectiveTargetUserId}`).emit('webrtc:call-incoming', {
+            callId,
+            fromUserId: callerId,
+            fromSocketId: socket.id,
+            fromUsername: callerName,
+            profileImage: callerImage,
+            roomId: roomId || null,
+            isVideo: !!isVideo,
+            isGroup: false,
+          });
+          ack?.({ ok: true, callId, isGroup: false });
+          return;
+        }
+
+        if (!roomId || !mongoose.Types.ObjectId.isValid(roomId)) {
+          throw new Error('Invalid roomId');
+        }
+        if (!roomDoc) {
+          throw new Error('Room not found');
+        }
+
+        const isBanned = (roomDoc.bannedUsers || []).some((b) => b.user.toString() === callerId);
+        if (isBanned) return ack?.({ ok: false, error: 'You are banned from this room' });
+
+        const isMember = (roomDoc.members || []).some((m) => m.user.toString() === callerId);
+        if (roomDoc.type === 'private' && !isMember) {
+          return ack?.({ ok: false, error: 'Not a member of this private room' });
+        }
+
+        const existingSession = activeRoomCalls.get(roomId);
+        if (existingSession) {
+          joinParticipantToSession(socket, io, existingSession, false, !isVideo);
+          ack?.({ ok: true, joinedExisting: true, ...serializeRoomCall(existingSession), isGroup: true });
+          return;
+        }
+
+        const memberIds = await resolveRoomMembersForCall(roomDoc, io, roomId);
+        memberIds.delete(callerId);
+
+        const callerUser = await User.findById(callerId).select('privacySettings.blockedUsers').lean();
+        const callerBlocked = new Set<string>(
+          (callerUser?.privacySettings?.blockedUsers || []).map((id) => id.toString())
+        );
+
+        if (memberIds.size > 0) {
+          const memberDocs = await User.find({ _id: { $in: [...memberIds] } })
+            .select('privacySettings.blockedUsers')
+            .lean();
+          for (const doc of memberDocs) {
+            const mid = doc._id.toString();
+            const blockedByMember = (doc.privacySettings?.blockedUsers || []).some(
+              (id) => id.toString() === callerId
+            );
+            if (blockedByMember || callerBlocked.has(mid)) {
+              memberIds.delete(mid);
+            }
+          }
         }
 
         const callId = uuidv4();
-        const payload = {
+        const session: ActiveRoomCallSession = {
+          callId,
+          roomId,
+          roomName: roomDoc.name || 'Group Channel',
+          isVideo: !!isVideo,
+          initiatorId: callerId,
+          startedAt: Date.now(),
+          participants: new Map([
+            [
+              callerId,
+              {
+                userId: callerId,
+                username: socket.user.username,
+                name: callerName,
+                profileImage: callerImage || '',
+                socketId: socket.id,
+                isMuted: false,
+                isVideoOff: !isVideo,
+                joinedAt: Date.now(),
+              },
+            ],
+          ]),
+          notifiedUsers: new Set(memberIds),
+        };
+
+        activeRoomCalls.set(roomId, session);
+
+        const incomingPayload = {
           callId,
           fromUserId: callerId,
           fromSocketId: socket.id,
           fromUsername: callerName,
           profileImage: callerImage,
-          roomId: roomId || null,
+          roomId,
+          roomName: session.roomName,
           isVideo: !!isVideo,
-          isGroup: false,
+          isGroup: true,
+          participantCount: 1,
         };
 
-        io.to(`user:${effectiveTargetUserId}`).emit('webrtc:call-incoming', payload);
-        ack?.({ ok: true, callId, isGroup: false });
-        return;
-      }
+        for (const memberId of memberIds) {
+          io.to(`user:${memberId}`).emit('webrtc:call-incoming', incomingPayload);
+        }
 
-      // Group Channel Call
-      if (!roomId || !mongoose.Types.ObjectId.isValid(roomId)) {
-        throw new Error('Invalid roomId');
-      }
-      if (!roomDoc) {
-        throw new Error('Room not found');
-      }
+        broadcastRoomCallUpdate(io, session);
 
-      const isBanned = (roomDoc.bannedUsers || []).some((b: any) => b.user.toString() === callerId);
-      if (isBanned) {
-        return ack?.({ ok: false, error: 'You are banned from this room' });
-      }
-
-      const isMember = (roomDoc.members || []).some((m: any) => m.user.toString() === callerId);
-      if (roomDoc.type === 'private' && !isMember) {
-        return ack?.({ ok: false, error: 'Not a member of this private room' });
-      }
-
-      // If a call is already active in this room, join the caller into it cleanly
-      const existingSession = activeRoomCalls.get(roomId);
-      if (existingSession) {
-        joinParticipantToSession(socket, io, existingSession, false, !isVideo);
         ack?.({
           ok: true,
-          joinedExisting: true,
-          ...serializeRoomCall(existingSession),
+          callId,
           isGroup: true,
+          roomName: session.roomName,
+          notifiedCount: memberIds.size,
         });
-        return;
+      } catch (err: unknown) {
+        ack?.({ ok: false, error: getErrMessage(err) });
       }
+    }
+  );
 
-      const memberIds = await resolveRoomMembersForCall(roomDoc, io, roomId);
-      memberIds.delete(callerId);
+  socket.on(
+    'webrtc:call-join',
+    async ({ roomId, isMuted, isVideoOff }: { roomId?: string; isMuted?: boolean; isVideoOff?: boolean } = {}, ack?: AckFn) => {
+      try {
+        if (!socket.user) throw new Error('Unauthorized');
+        if (!roomId) throw new Error('roomId required');
+        const session = activeRoomCalls.get(roomId);
+        if (!session) throw new Error('No active call in this room');
 
-      // Filter out users who have blocked caller (or whom caller has blocked)
-      const callerUser: any = await User.findById(callerId).select('privacySettings.blockedUsers').lean();
-      const callerBlocked = new Set<string>(
-        (callerUser?.privacySettings?.blockedUsers || []).map((id: any) => id.toString())
-      );
-
-      if (memberIds.size > 0) {
-        const memberDocs: any[] = await User.find({ _id: { $in: [...memberIds] } })
-          .select('privacySettings.blockedUsers')
-          .lean();
-        for (const doc of memberDocs) {
-          const mid = doc._id.toString();
-          const blockedByMember = (doc.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === callerId
-          );
-          if (blockedByMember || callerBlocked.has(mid)) {
-            memberIds.delete(mid);
+        if (mongoose.Types.ObjectId.isValid(roomId)) {
+          const room = await Room.findById(roomId).lean();
+          if (!room) throw new Error('Room not found');
+          const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === socket.user!.id);
+          if (isBanned) throw new Error('You are banned from this room');
+          const isMember = (room.members || []).some((m) => m.user.toString() === socket.user!.id);
+          if (room.type === 'private' && !isMember) {
+            throw new Error('Not a member of this private room');
           }
         }
+
+        joinParticipantToSession(socket, io, session, isMuted, isVideoOff);
+        ack?.({ ok: true, ...serializeRoomCall(session), isGroup: true });
+      } catch (err: unknown) {
+        ack?.({ ok: false, error: getErrMessage(err) });
       }
-
-      const callId = uuidv4();
-      const session: ActiveRoomCallSession = {
-        callId,
-        roomId,
-        roomName: roomDoc.name || 'Group Channel',
-        isVideo: !!isVideo,
-        initiatorId: callerId,
-        startedAt: Date.now(),
-        participants: new Map([
-          [
-            callerId,
-            {
-              userId: callerId,
-              username: socket.user.username,
-              name: callerName,
-              profileImage: callerImage || '',
-              socketId: socket.id,
-              isMuted: false,
-              isVideoOff: !isVideo,
-              joinedAt: Date.now(),
-            },
-          ],
-        ]),
-        notifiedUsers: new Set(memberIds),
-      };
-
-      activeRoomCalls.set(roomId, session);
-
-      const incomingPayload = {
-        callId,
-        fromUserId: callerId,
-        fromSocketId: socket.id,
-        fromUsername: callerName,
-        profileImage: callerImage,
-        roomId,
-        roomName: session.roomName,
-        isVideo: !!isVideo,
-        isGroup: true,
-        participantCount: 1,
-      };
-
-      // Deliver incoming call to EVERY room member via their personal user room
-      for (const memberId of memberIds) {
-        io.to(`user:${memberId}`).emit('webrtc:call-incoming', incomingPayload);
-      }
-
-      broadcastRoomCallUpdate(io, session);
-
-      ack?.({
-        ok: true,
-        callId,
-        isGroup: true,
-        roomName: session.roomName,
-        notifiedCount: memberIds.size,
-      });
-    } catch (err: any) {
-      ack?.({ ok: false, error: err.message });
     }
-  });
+  );
 
-  // Join an already-active room call (e.g. from the ongoing call banner)
-  socket.on('webrtc:call-join', async ({ roomId, isMuted, isVideoOff }: any = {}, ack?: any) => {
-    try {
-      if (!roomId) throw new Error('roomId required');
-      const session = activeRoomCalls.get(roomId);
-      if (!session) throw new Error('No active call in this room');
-
-      if (mongoose.Types.ObjectId.isValid(roomId)) {
-        const room = await Room.findById(roomId).lean();
-        if (!room) throw new Error('Room not found');
-        const isBanned = (room.bannedUsers || []).some((b: any) => b.user.toString() === socket.user.id);
-        if (isBanned) throw new Error('You are banned from this room');
-        const isMember = (room.members || []).some((m: any) => m.user.toString() === socket.user.id);
-        if (room.type === 'private' && !isMember) {
-          throw new Error('Not a member of this private room');
+  socket.on(
+    'webrtc:call-accept',
+    async (
+      { toUserId, roomId, callId, isMuted, isVideoOff }: { toUserId?: string; roomId?: string; callId?: string; isMuted?: boolean; isVideoOff?: boolean } = {},
+      ack?: AckFn
+    ) => {
+      try {
+        if (!socket.user) throw new Error('Unauthorized');
+        if (roomId && activeRoomCalls.has(roomId)) {
+          const session = activeRoomCalls.get(roomId)!;
+          if (callId && session.callId !== callId) {
+            throw new Error('Call has already ended');
+          }
+          joinParticipantToSession(socket, io, session, isMuted, isVideoOff);
+          ack?.({ ok: true, isGroup: true, ...serializeRoomCall(session) });
+          return;
         }
+
+        let effectiveToUserId = toUserId;
+        if (!effectiveToUserId && roomId && mongoose.Types.ObjectId.isValid(roomId)) {
+          const room = await Room.findById(roomId).lean();
+          if (room?.isDM) {
+            const partner = (room.members || []).find((m) => m.user.toString() !== socket.user!.id);
+            if (partner) effectiveToUserId = partner.user.toString();
+          }
+        }
+
+        if (effectiveToUserId) {
+          const blockError = await checkDirectBlockStatus(socket.user.id, effectiveToUserId);
+          if (blockError) return ack?.({ ok: false, error: blockError });
+        }
+
+        const payload = {
+          callId: callId || null,
+          acceptedBy: socket.user.id,
+          acceptedSocketId: socket.id,
+          acceptedUsername: socket.user.name || socket.user.username,
+          profileImage: socket.user.profileImage || null,
+          roomId: roomId || null,
+        };
+
+        if (effectiveToUserId) {
+          io.to(`user:${effectiveToUserId}`).emit('webrtc:call-accepted', payload);
+        } else if (roomId) {
+          socket.to(roomId).emit('webrtc:call-accepted', payload);
+        }
+
+        socket.to(`user:${socket.user.id}`).emit('webrtc:call-handled', {
+          callId: callId || null,
+          roomId: roomId || null,
+          action: 'accepted',
+        });
+
+        ack?.({ ok: true, isGroup: false });
+      } catch (err: unknown) {
+        ack?.({ ok: false, error: getErrMessage(err) });
       }
-
-      joinParticipantToSession(socket, io, session, isMuted, isVideoOff);
-      ack?.({ ok: true, ...serializeRoomCall(session), isGroup: true });
-    } catch (err: any) {
-      ack?.({ ok: false, error: err.message });
     }
-  });
+  );
 
-  // Accept incoming call
-  socket.on('webrtc:call-accept', async ({ toUserId, roomId, callId, isMuted, isVideoOff }: any = {}, ack?: any) => {
-    try {
-      // Group room call accept
+  socket.on(
+    'webrtc:call-reject',
+    ({ toUserId, roomId, callId, isGroup }: { toUserId?: string; roomId?: string; callId?: string; isGroup?: boolean } = {}, ack?: AckFn) => {
+      try {
+        if (!socket.user) throw new Error('Unauthorized');
+        socket.to(`user:${socket.user.id}`).emit('webrtc:call-handled', {
+          callId: callId || null,
+          roomId: roomId || null,
+          action: 'rejected',
+        });
+
+        const session = roomId ? activeRoomCalls.get(roomId) : null;
+        if (isGroup || session) {
+          if (session) {
+            io.to(`user:${session.initiatorId}`).emit('webrtc:participant-declined', {
+              callId: session.callId,
+              roomId,
+              rejectedBy: socket.user.id,
+              rejectedUsername: socket.user.name || socket.user.username,
+            });
+          }
+          ack?.({ ok: true });
+          return;
+        }
+
+        const payload = {
+          callId: callId || null,
+          rejectedBy: socket.user.id,
+          roomId: roomId || null,
+        };
+
+        if (toUserId) {
+          io.to(`user:${toUserId}`).emit('webrtc:call-rejected', payload);
+        } else if (roomId) {
+          socket.to(roomId).emit('webrtc:call-rejected', payload);
+        }
+
+        ack?.({ ok: true });
+      } catch (err: unknown) {
+        ack?.({ ok: false, error: getErrMessage(err) });
+      }
+    }
+  );
+
+  socket.on('webrtc:offer', (data: RelayPayload, ack?: AckFn) =>
+    relaySignalingMessage(socket, io, 'webrtc:offer', 'offer', data, ack)
+  );
+
+  socket.on('webrtc:answer', (data: RelayPayload, ack?: AckFn) =>
+    relaySignalingMessage(socket, io, 'webrtc:answer', 'answer', data, ack)
+  );
+
+  socket.on('webrtc:ice-candidate', (data: RelayPayload, ack?: AckFn) =>
+    relaySignalingMessage(socket, io, 'webrtc:ice-candidate', 'candidate', data, ack)
+  );
+
+  socket.on(
+    'webrtc:media-state',
+    ({ toUserId, roomId, isMuted, isVideoOff }: { toUserId?: string; roomId?: string; isMuted?: boolean; isVideoOff?: boolean } = {}) => {
+      if (!socket.user) return;
+      const payload = {
+        userId: socket.user.id,
+        roomId: roomId || null,
+        isMuted: !!isMuted,
+        isVideoOff: !!isVideoOff,
+      };
+
       if (roomId && activeRoomCalls.has(roomId)) {
         const session = activeRoomCalls.get(roomId)!;
-        if (callId && session.callId !== callId) {
-          throw new Error('Call has already ended');
+        const self = session.participants.get(socket.user.id);
+        if (self) {
+          self.isMuted = !!isMuted;
+          self.isVideoOff = !!isVideoOff;
         }
-        joinParticipantToSession(socket, io, session, isMuted, isVideoOff);
-        ack?.({ ok: true, isGroup: true, ...serializeRoomCall(session) });
-        return;
-      }
-
-      // 1-on-1 / DM call accept
-      let effectiveToUserId = toUserId;
-      if (!effectiveToUserId && roomId && mongoose.Types.ObjectId.isValid(roomId)) {
-        const room = await Room.findById(roomId).lean();
-        if (room?.isDM) {
-          const partner = (room.members || []).find((m: any) => m.user.toString() !== socket.user.id);
-          if (partner) {
-            effectiveToUserId = partner.user.toString();
+        for (const peer of session.participants.values()) {
+          if (peer.userId !== socket.user.id) {
+            io.to(peer.socketId).emit('webrtc:media-state', payload);
           }
         }
-      }
-
-      if (effectiveToUserId) {
-        const [toUser, currentUser]: any[] = await Promise.all([
-          User.findById(effectiveToUserId).lean(),
-          User.findById(socket.user.id).lean(),
-        ]);
-        if (
-          toUser &&
-          (toUser.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === socket.user.id
-          )
-        ) {
-          return ack?.({ ok: false, error: 'User is unavailable' });
-        }
-        if (
-          currentUser &&
-          (currentUser.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === effectiveToUserId
-          )
-        ) {
-          return ack?.({ ok: false, error: 'You have blocked this user' });
-        }
-      }
-
-      const payload = {
-        callId: callId || null,
-        acceptedBy: socket.user.id,
-        acceptedSocketId: socket.id,
-        acceptedUsername: socket.user.name || socket.user.username,
-        profileImage: socket.user.profileImage || null,
-        roomId: roomId || null,
-      };
-
-      if (effectiveToUserId) {
-        io.to(`user:${effectiveToUserId}`).emit('webrtc:call-accepted', payload);
-      } else if (roomId) {
-        socket.to(roomId).emit('webrtc:call-accepted', payload);
-      }
-
-      socket.to(`user:${socket.user.id}`).emit('webrtc:call-handled', {
-        callId: callId || null,
-        roomId: roomId || null,
-        action: 'accepted',
-      });
-
-      ack?.({ ok: true, isGroup: false });
-    } catch (err: any) {
-      ack?.({ ok: false, error: err.message });
-    }
-  });
-
-  // Reject incoming call
-  socket.on('webrtc:call-reject', ({ toUserId, roomId, callId, isGroup }: any = {}, ack?: any) => {
-    try {
-      // Dismiss incoming banner on sibling tabs of the rejecting user
-      socket.to(`user:${socket.user.id}`).emit('webrtc:call-handled', {
-        callId: callId || null,
-        roomId: roomId || null,
-        action: 'rejected',
-      });
-
-      const session = roomId ? activeRoomCalls.get(roomId) : null;
-      if (isGroup || session) {
-        // In a group call, one person declining must NOT end the call for everyone else
-        if (session) {
-          io.to(`user:${session.initiatorId}`).emit('webrtc:participant-declined', {
-            callId: session.callId,
-            roomId,
-            rejectedBy: socket.user.id,
-            rejectedUsername: socket.user.name || socket.user.username,
-          });
-        }
-        ack?.({ ok: true });
         return;
       }
-
-      const payload = {
-        callId: callId || null,
-        rejectedBy: socket.user.id,
-        roomId: roomId || null,
-      };
 
       if (toUserId) {
-        io.to(`user:${toUserId}`).emit('webrtc:call-rejected', payload);
-      } else if (roomId) {
-        socket.to(roomId).emit('webrtc:call-rejected', payload);
+        io.to(`user:${toUserId}`).emit('webrtc:media-state', payload);
       }
-
-      ack?.({ ok: true });
-    } catch (err: any) {
-      ack?.({ ok: false, error: err.message });
     }
-  });
+  );
 
-  // Relay WebRTC Offer (SDP)
-  socket.on('webrtc:offer', (data: any, ack?: any) => {
-    try {
-      if (!data || typeof data !== 'object') {
-        ack?.({ ok: false, error: 'Invalid payload' });
-        return;
-      }
-      const { toUserId, toSocketId, roomId, callId, offer } = data;
-      if (!offer || typeof offer !== 'object') {
-        ack?.({ ok: false, error: 'Valid SDP offer object is required' });
-        return;
-      }
-      if (!toUserId && !roomId) {
-        ack?.({ ok: false, error: 'toUserId or roomId is required' });
-        return;
-      }
-      const payload = {
-        callId: callId || null,
-        fromUserId: socket.user?.id,
-        fromSocketId: socket.id,
-        fromUsername: socket.user?.name || socket.user?.username,
-        profileImage: socket.user?.profileImage || '',
-        offer,
-        roomId: roomId || null,
-      };
-      if (toSocketId) {
-        io.to(toSocketId).emit('webrtc:offer', payload);
-      } else if (toUserId) {
-        io.to(`user:${toUserId}`).emit('webrtc:offer', payload);
-      } else if (roomId) {
-        socket.to(roomId).emit('webrtc:offer', payload);
-      }
-      ack?.({ ok: true });
-    } catch (err: any) {
-      console.warn('[webrtc:offer] signal error:', err?.message || err);
-      ack?.({ ok: false, error: err?.message || 'Offer relay failed' });
-    }
-  });
-
-  // Relay WebRTC Answer (SDP)
-  socket.on('webrtc:answer', (data: any, ack?: any) => {
-    try {
-      if (!data || typeof data !== 'object') {
-        ack?.({ ok: false, error: 'Invalid payload' });
-        return;
-      }
-      const { toUserId, toSocketId, roomId, callId, answer } = data;
-      if (!answer || typeof answer !== 'object') {
-        ack?.({ ok: false, error: 'Valid SDP answer object is required' });
-        return;
-      }
-      if (!toUserId && !roomId) {
-        ack?.({ ok: false, error: 'toUserId or roomId is required' });
-        return;
-      }
-      const payload = {
-        callId: callId || null,
-        fromUserId: socket.user?.id,
-        fromSocketId: socket.id,
-        answer,
-        roomId: roomId || null,
-      };
-      if (toSocketId) {
-        io.to(toSocketId).emit('webrtc:answer', payload);
-      } else if (toUserId) {
-        io.to(`user:${toUserId}`).emit('webrtc:answer', payload);
-      } else if (roomId) {
-        socket.to(roomId).emit('webrtc:answer', payload);
-      }
-      ack?.({ ok: true });
-    } catch (err: any) {
-      console.warn('[webrtc:answer] signal error:', err?.message || err);
-      ack?.({ ok: false, error: err?.message || 'Answer relay failed' });
-    }
-  });
-
-  // Relay ICE Candidate
-  socket.on('webrtc:ice-candidate', (data: any, ack?: any) => {
-    try {
-      if (!data || typeof data !== 'object') {
-        ack?.({ ok: false, error: 'Invalid payload' });
-        return;
-      }
-      const { toUserId, toSocketId, roomId, callId, candidate } = data;
-      if (!candidate || typeof candidate !== 'object') {
-        ack?.({ ok: false, error: 'Valid candidate object is required' });
-        return;
-      }
-      if (!toUserId && !roomId) {
-        ack?.({ ok: false, error: 'toUserId or roomId is required' });
-        return;
-      }
-      const payload = {
-        callId: callId || null,
-        fromUserId: socket.user?.id,
-        fromSocketId: socket.id,
-        candidate,
-        roomId: roomId || null,
-      };
-      if (toSocketId) {
-        io.to(toSocketId).emit('webrtc:ice-candidate', payload);
-      } else if (toUserId) {
-        io.to(`user:${toUserId}`).emit('webrtc:ice-candidate', payload);
-      } else if (roomId) {
-        socket.to(roomId).emit('webrtc:ice-candidate', payload);
-      }
-      ack?.({ ok: true });
-    } catch (err: any) {
-      console.warn('[webrtc:ice-candidate] signal error:', err?.message || err);
-      ack?.({ ok: false, error: err?.message || 'ICE candidate relay failed' });
-    }
-  });
-
-  // Relay mute / camera state updates in a call
-  socket.on('webrtc:media-state', ({ toUserId, roomId, isMuted, isVideoOff }: any = {}) => {
-    const payload = {
-      userId: socket.user.id,
-      roomId: roomId || null,
-      isMuted: !!isMuted,
-      isVideoOff: !!isVideoOff,
-    };
-
-    if (roomId && activeRoomCalls.has(roomId)) {
-      const session = activeRoomCalls.get(roomId)!;
-      const self = session.participants.get(socket.user.id);
-      if (self) {
-        self.isMuted = !!isMuted;
-        self.isVideoOff = !!isVideoOff;
-      }
-      for (const peer of session.participants.values()) {
-        if (peer.userId !== socket.user.id) {
-          io.to(peer.socketId).emit('webrtc:media-state', payload);
+  socket.on(
+    'webrtc:call-end',
+    (data: { toUserId?: string; roomId?: string; callId?: string } | undefined, ack?: AckFn) => {
+      try {
+        if (!data || !socket.user) {
+          ack?.({ ok: false, error: 'No data provided' });
+          return;
         }
-      }
-      return;
-    }
+        const { toUserId, roomId, callId } = data;
 
-    if (toUserId) {
-      io.to(`user:${toUserId}`).emit('webrtc:media-state', payload);
-    }
-  });
+        if (roomId && activeRoomCalls.has(roomId)) {
+          removeParticipantFromRoomCall(socket, io, roomId);
+          ack?.({ ok: true });
+          return;
+        }
 
-  // Leave / End Call
-  socket.on('webrtc:call-end', (data: any, ack?: any) => {
-    try {
-      if (!data) {
-        ack?.({ ok: false, error: 'No data provided' });
-        return;
-      }
-      const { toUserId, roomId, callId } = data;
-
-      if (roomId && activeRoomCalls.has(roomId)) {
-        removeParticipantFromRoomCall(socket, io, roomId);
+        const payload = {
+          callId: callId || null,
+          endedBy: socket.user.id,
+          roomId: roomId || null,
+        };
+        if (toUserId) {
+          io.to(`user:${toUserId}`).emit('webrtc:call-ended', payload);
+        } else if (roomId) {
+          socket.to(roomId).emit('webrtc:call-ended', payload);
+        }
         ack?.({ ok: true });
-        return;
+      } catch (err: unknown) {
+        const msg = getErrMessage(err, 'Call end relay failed');
+        console.warn('[webrtc:call-end] signal error:', msg);
+        ack?.({ ok: false, error: msg });
       }
-
-      const payload = {
-        callId: callId || null,
-        endedBy: socket.user.id,
-        roomId: roomId || null,
-      };
-      if (toUserId) {
-        io.to(`user:${toUserId}`).emit('webrtc:call-ended', payload);
-      } else if (roomId) {
-        socket.to(roomId).emit('webrtc:call-ended', payload);
-      }
-      ack?.({ ok: true });
-    } catch (err: any) {
-      console.warn('[webrtc:call-end] signal error:', err?.message || err);
-      ack?.({ ok: false, error: err?.message || 'Call end relay failed' });
     }
-  });
+  );
 }

@@ -35,6 +35,9 @@ declare module 'socket.io' {
   interface Socket {
     user?: AuthUserContext;
   }
+  interface RemoteSocket<EmitEvents, SocketData> {
+    user?: AuthUserContext;
+  }
 }
 
 declare module 'mongoose' {
