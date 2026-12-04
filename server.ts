@@ -91,7 +91,7 @@ try {
 const server = http.createServer(app);
 const { close: closeSocket } = attachSocket(server);
 
-server.on('error', (err: any) => {
+server.on('error', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EADDRINUSE') {
     console.error(`[fatal] port ${PORT} is already in use`);
   } else {

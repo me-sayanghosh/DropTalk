@@ -6,6 +6,10 @@ import { api } from '../../../shared/utils/api';
 import Link from 'next/link';
 import { AlertTriangle, Lock } from 'lucide-react';
 
+interface ApiErrorLike {
+  response?: { status?: number; data?: { error?: string } };
+}
+
 interface GroupPreview {
   id: string;
   name: string;
@@ -32,8 +36,9 @@ export default function InvitePage() {
         setError(null);
         const res = await api.get(`/rooms/invite/${inviteCode}`);
         setGroup(res.data);
-      } catch (err: any) {
-        setError(err.response?.data?.error || 'Invalid or expired invite link');
+      } catch (err: unknown) {
+        const apiErr = err as ApiErrorLike;
+        setError(apiErr.response?.data?.error || 'Invalid or expired invite link');
       } finally {
         setLoading(false);
       }
@@ -52,11 +57,12 @@ export default function InvitePage() {
       } else {
         router.push('/chat');
       }
-    } catch (err: any) {
-      if (err.response?.status === 401) {
+    } catch (err: unknown) {
+      const apiErr = err as ApiErrorLike;
+      if (apiErr.response?.status === 401) {
         router.push(`/login?redirect=/invite/${inviteCode}`);
       } else {
-        setError(err.response?.data?.error || 'Failed to join group');
+        setError(apiErr.response?.data?.error || 'Failed to join group');
       }
     } finally {
       setJoining(false);

@@ -23,15 +23,15 @@ const app = createApp();
 
 try {
   await connectDB(MONGODB_URI);
-} catch (err: any) {
-  console.error('[fatal] database connection failed:', err.message);
+} catch (err: unknown) {
+  console.error('[fatal] database connection failed:', err instanceof Error ? err.message : err);
   process.exit(1);
 }
 
 const server = http.createServer(app);
 const { close: closeSocket } = attachSocket(server);
 
-server.on('error', (err: any) => {
+server.on('error', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EADDRINUSE') {
     console.error(`[fatal] port ${PORT} is already in use`);
   } else {
@@ -47,7 +47,7 @@ server.listen(PORT, () => {
   }, 90000);
 });
 
-const gracefulShutdown = (signal) => {
+const gracefulShutdown = (signal: string) => {
   console.log(`[server] ${signal} received, shutting down...`);
   server.close(async () => {
     await closeSocket();

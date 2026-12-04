@@ -2,7 +2,7 @@
 
 import React, { useRef, useState } from 'react';
 import Link from 'next/link';
-import { motion, useInView } from 'framer-motion';
+import { motion, useInView, type Variants } from 'framer-motion';
 import {
   Lock,
   MessageSquare,
@@ -32,7 +32,7 @@ import {
   SecurityShieldIllustration,
 } from '../components/Illustrations';
 
-const fadeUp: any = {
+const fadeUp: Variants = {
   hidden: { opacity: 0, y: 20 },
   visible: (i: number = 0) => ({
     opacity: 1,
@@ -110,7 +110,9 @@ const FAQS = [
   },
 ];
 
-function FeatureCard({ feature, index }: { feature: any; index: number }) {
+type FeatureItem = (typeof FEATURES)[number];
+
+function FeatureCard({ feature, index }: { feature: FeatureItem; index: number }) {
   const ref = useRef<HTMLDivElement>(null);
   const inView = useInView(ref, { once: true, amount: 0.2 });
   const Icon = feature.icon;

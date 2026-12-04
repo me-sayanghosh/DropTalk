@@ -1,8 +1,9 @@
 import type { NextApiRequest, NextApiResponse, PageConfig } from 'next';
+import type { Express } from 'express';
 import { createApp } from '../../../server/src/createApp';
 import { connectDB } from '../../../server/src/shared/config/db';
 
-let expressApp: any = null;
+let expressApp: Express | null = null;
 
 export const config: PageConfig = {
   api: {
@@ -32,10 +33,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     if (mongoUri) {
       await connectDB(mongoUri);
     }
-  } catch (e: any) {
-    console.error('[db] serverless connect error:', e.message);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[db] serverless connect error:', msg);
     return res.status(500).json({
-      error: `Database connection failed: ${e.message}. Please verify your MONGODB_URI in Vercel Environment Variables and ensure 0.0.0.0/0 (allow access from anywhere) is configured in your MongoDB Atlas Network Access.`,
+      error: `Database connection failed: ${msg}. Please verify your MONGODB_URI in Vercel Environment Variables and ensure 0.0.0.0/0 (allow access from anywhere) is configured in your MongoDB Atlas Network Access.`,
     });
   }
 
