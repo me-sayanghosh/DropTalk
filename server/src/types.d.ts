@@ -19,14 +19,21 @@ export interface AuthUserContext {
   };
 }
 
+export interface UploadedFileInfo {
+  filename: string;
+  originalname: string;
+  mimetype: string;
+  size: number;
+}
+
 declare global {
   namespace Express {
     interface Request {
-      user?: any;
+      user?: AuthUserContext;
       room?: any;
       roomMember?: any;
-      file?: any;
-      files?: any;
+      file?: UploadedFileInfo;
+      files?: UploadedFileInfo[] | { [fieldname: string]: UploadedFileInfo[] };
     }
   }
 }

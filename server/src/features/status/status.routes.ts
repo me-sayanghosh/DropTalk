@@ -1,15 +1,21 @@
-import { Router, Request, Response } from 'express';
+import { Router, type Request, type Response } from 'express';
+import mongoose from 'mongoose';
 import { requireAuth } from '../../shared/middleware/auth';
 import { Status } from './status.model';
 import { User } from '../auth/user.model';
 import { getIO } from '../../shared/socket/index';
+import { getErrorMessage } from '../../shared/utils/helpers';
 
 export const statusRouter = Router();
 
+interface BlockedListUser {
+  privacySettings?: { blockedUsers?: { toString(): string }[] };
+}
+
 statusRouter.post('/create', requireAuth, async (req: Request, res: Response) => {
   try {
-    const currentUserId = req.user.id || req.user._id;
-    const { mediaUrl, mediaType = 'image', caption = '' } = req.body;
+    const currentUserId = req.user.id;
+    const { mediaUrl, mediaType = 'image', caption = '' } = req.body || {};
     if (!mediaUrl || typeof mediaUrl !== 'string') {
       return res.status(400).json({ error: 'mediaUrl is required' });
     }
@@ -30,12 +36,12 @@ statusRouter.post('/create', requireAuth, async (req: Request, res: Response) =>
       const io = getIO();
       if (io) {
         const [authorUser, usersWhoBlockedMe] = await Promise.all([
-          User.findById(currentUserId).select('privacySettings.blockedUsers').lean(),
+          User.findById(currentUserId).select('privacySettings.blockedUsers').lean<BlockedListUser | null>(),
           User.find({ 'privacySettings.blockedUsers': currentUserId }).select('_id').lean(),
         ]);
         const blockedIds = new Set<string>([
-          ...((authorUser as any)?.privacySettings?.blockedUsers || []).map((id: any) => id.toString()),
-          ...usersWhoBlockedMe.map((u: any) => u._id.toString()),
+          ...(authorUser?.privacySettings?.blockedUsers || []).map((id) => id.toString()),
+          ...usersWhoBlockedMe.map((u) => u._id.toString()),
         ]);
 
         if (blockedIds.size === 0) {
@@ -43,7 +49,7 @@ statusRouter.post('/create', requireAuth, async (req: Request, res: Response) =>
         } else {
           const sockets = await io.fetchSockets();
           for (const s of sockets) {
-            const uid = (s as any).user?.id?.toString();
+            const uid = s.user?.id;
             if (!uid || !blockedIds.has(uid)) {
               s.emit('status:new', clientPayload);
             }
@@ -51,27 +57,25 @@ statusRouter.post('/create', requireAuth, async (req: Request, res: Response) =>
         }
       }
     } catch {
-      // Ignore if socket not initialized
+      // Socket broadcast is best-effort if server is not attached
     }
 
     return res.status(201).json({ status: clientPayload });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to create status' });
+  } catch (err) {
+    return res.status(500).json({ error: getErrorMessage(err, 'Failed to create status') });
   }
 });
 
 statusRouter.get('/feed', requireAuth, async (req: Request, res: Response) => {
   try {
-    const currentUserId = req.user.id || req.user._id;
+    const currentUserId = req.user.id;
     const currentUser = await User.findById(currentUserId);
-    const blockedList = (currentUser?.privacySettings?.blockedUsers || []).map((id: any) => id.toString());
+    const blockedList = (currentUser?.privacySettings?.blockedUsers || []).map((id) => id.toString());
 
-    // Bidirectional blocking: find users who have blocked current user
     const usersWhoBlockedMe = await User.find({
       'privacySettings.blockedUsers': currentUserId,
     }).select('_id');
-    const blockedByOthersList = usersWhoBlockedMe.map((u) => u._id.toString());
-    const allBlockedIds = new Set([...blockedList, ...blockedByOthersList]);
+    const allBlockedIds = new Set([...blockedList, ...usersWhoBlockedMe.map((u) => u._id.toString())]);
 
     const activeStatuses = await Status.find({
       expiresAt: { $gt: new Date() },
@@ -80,42 +84,42 @@ statusRouter.get('/feed', requireAuth, async (req: Request, res: Response) => {
       .populate('user', 'username name profileImage')
       .populate('viewers.user', 'username name profileImage');
 
-    // Filter out statuses from blocked users or users who blocked current user
-    const filtered = activeStatuses.filter((s: any) => {
-      const userId = s.user?._id?.toString() || s.user?.toString();
+    const filtered = activeStatuses.filter((s) => {
+      const userRef = s.user as { _id?: { toString(): string }; toString(): string } | null;
+      const userId = userRef?._id?.toString() || userRef?.toString() || '';
       return !allBlockedIds.has(userId);
     });
 
     return res.json({
       statuses: filtered.map((s) => s.toClient()),
     });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to fetch status feed' });
+  } catch (err) {
+    return res.status(500).json({ error: getErrorMessage(err, 'Failed to fetch status feed') });
   }
 });
 
 statusRouter.post('/:id/view', requireAuth, async (req: Request, res: Response) => {
   try {
-    const currentUserId = req.user.id || req.user._id;
+    const currentUserId = req.user.id;
     const status = await Status.findById(req.params.id);
     if (!status) {
       return res.status(404).json({ error: 'Status not found' });
     }
 
-    const statusAuthorId = (status.user?._id || status.user).toString();
+    const statusUserRef = status.user as { _id?: { toString(): string }; toString(): string };
+    const statusAuthorId = (statusUserRef._id || statusUserRef).toString();
 
-    // Bidirectional blocking check: cannot view status if either user blocked the other
-    if (statusAuthorId !== currentUserId.toString()) {
+    if (statusAuthorId !== currentUserId) {
       const [authorUser, currentUser] = await Promise.all([
         User.findById(statusAuthorId).select('privacySettings'),
         User.findById(currentUserId).select('privacySettings'),
       ]);
 
       const authorBlockedMe = (authorUser?.privacySettings?.blockedUsers || []).some(
-        (id: any) => id.toString() === currentUserId.toString()
+        (id) => id.toString() === currentUserId,
       );
       const meBlockedAuthor = (currentUser?.privacySettings?.blockedUsers || []).some(
-        (id: any) => id.toString() === statusAuthorId
+        (id) => id.toString() === statusAuthorId,
       );
 
       if (authorBlockedMe || meBlockedAuthor) {
@@ -123,39 +127,40 @@ statusRouter.post('/:id/view', requireAuth, async (req: Request, res: Response) 
       }
     }
 
-    const alreadyViewed = status.viewers.some(
-      (v: any) => (v.user?._id?.toString() || v.user?.toString()) === currentUserId.toString()
-    );
+    const alreadyViewed = status.viewers.some((v) => {
+      const viewerRef = v.user as { _id?: { toString(): string }; toString(): string } | null;
+      return (viewerRef?._id?.toString() || viewerRef?.toString()) === currentUserId;
+    });
 
     if (!alreadyViewed) {
       status.viewers.push({
-        user: currentUserId,
+        user: new mongoose.Types.ObjectId(currentUserId),
         viewedAt: new Date(),
-      } as any);
+      });
       await status.save();
     }
 
     return res.json({ success: true, viewersCount: status.viewers.length });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to record view' });
+  } catch (err) {
+    return res.status(500).json({ error: getErrorMessage(err, 'Failed to record view') });
   }
 });
 
 statusRouter.delete('/:id', requireAuth, async (req: Request, res: Response) => {
   try {
-    const currentUserId = req.user.id || req.user._id;
+    const currentUserId = req.user.id;
     const status = await Status.findById(req.params.id);
     if (!status) {
       return res.status(404).json({ error: 'Status not found' });
     }
 
-    if (status.user.toString() !== currentUserId.toString()) {
+    if (status.user.toString() !== currentUserId) {
       return res.status(403).json({ error: 'You can only delete your own status' });
     }
 
     await status.deleteOne();
     return res.json({ success: true, message: 'Status deleted' });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to delete status' });
+  } catch (err) {
+    return res.status(500).json({ error: getErrorMessage(err, 'Failed to delete status') });
   }
 });

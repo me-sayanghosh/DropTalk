@@ -15,7 +15,7 @@ const callLogSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-callLogSchema.methods.toClient = function (currentUserId) {
+callLogSchema.methods.toClient = function (currentUserId: string) {
   const isCaller = this.caller?._id
     ? this.caller._id.toString() === currentUserId
     : this.caller?.toString?.() === currentUserId;

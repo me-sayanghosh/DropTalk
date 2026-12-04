@@ -1,14 +1,15 @@
-import { Router } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import { v4 as uuidv4 } from 'uuid';
 import { requireAuth } from '../../shared/middleware/auth';
+import { getErrorMessage } from '../../shared/utils/helpers';
+import type { UploadedFileInfo } from '../../types';
 
 const router = Router();
 
-// On Vercel serverless, the filesystem is read-only except /tmp.
-// Use /tmp/uploads on Vercel, otherwise use <cwd>/uploads for local dev.
+// Vercel serverless mounts a read-only filesystem outside /tmp
 const isVercel = Boolean(process.env.VERCEL);
 const uploadsDir = isVercel
   ? path.join('/tmp', 'uploads')
@@ -18,19 +19,17 @@ try {
   if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true });
   }
-} catch (err: any) {
-  console.warn(`[upload] Could not create uploads directory at ${uploadsDir}:`, err.message);
+} catch (err) {
+  console.warn(`[upload] Could not create uploads directory at ${uploadsDir}:`, getErrorMessage(err));
 }
 
-// Multer Disk Storage setup
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
     cb(null, uploadsDir);
   },
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname);
-    const safeName = `${uuidv4()}${ext}`;
-    cb(null, safeName);
+    cb(null, `${uuidv4()}${ext}`);
   },
 });
 
@@ -41,21 +40,21 @@ const allowedMimeTypes = [
   'video/mp4', 'video/webm', 'video/quicktime',
 ];
 
-const fileFilter = (req, file, cb) => {
+const fileFilter: multer.Options['fileFilter'] = (_req, file, cb) => {
   if (allowedMimeTypes.includes(file.mimetype)) {
     cb(null, true);
   } else {
-    cb(new Error(`Invalid file type: ${file.mimetype}`), false);
+    cb(new Error(`Invalid file type: ${file.mimetype}`));
   }
 };
 
 const upload = multer({
   storage,
-  limits: { fileSize: 50 * 1024 * 1024 }, // 50 MB max
+  limits: { fileSize: 50 * 1024 * 1024 },
   fileFilter,
 });
 
-function getFileType(mimeType, filename) {
+function getFileType(mimeType: string, filename: string) {
   if (mimeType.startsWith('image/')) return 'image';
   if (mimeType.startsWith('video/')) return 'video';
   if (mimeType.startsWith('audio/')) return 'audio';
@@ -68,69 +67,56 @@ function getFileType(mimeType, filename) {
   return 'document';
 }
 
+function serializeUploadedFile(file: UploadedFileInfo) {
+  return {
+    url: `/uploads/${file.filename}`,
+    filename: file.originalname,
+    fileType: getFileType(file.mimetype, file.originalname),
+    mimeType: file.mimetype,
+    size: file.size,
+  };
+}
+
 router.use(requireAuth);
 
-// POST /api/upload - Single file upload
 router.post('/', upload.single('file'), (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded' });
     }
-
-    const fileType = getFileType(req.file.mimetype, req.file.originalname);
-    const fileUrl = `/uploads/${req.file.filename}`;
-
-    res.json({
-      ok: true,
-      attachment: {
-        url: fileUrl,
-        filename: req.file.originalname,
-        fileType,
-        mimeType: req.file.mimetype,
-        size: req.file.size,
-      },
-    });
+    res.json({ ok: true, attachment: serializeUploadedFile(req.file) });
   } catch (err) {
-    console.error('[upload] single error:', err.message);
+    console.error('[upload] single error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-// POST /api/upload/multiple - Up to 5 files at once
 router.post('/multiple', upload.array('files', 5), (req, res) => {
   try {
-    if (!req.files || req.files.length === 0) {
+    const files = Array.isArray(req.files) ? req.files : [];
+    if (files.length === 0) {
       return res.status(400).json({ error: 'No files uploaded' });
     }
-
-    const attachments = req.files.map((file) => ({
-      url: `/uploads/${file.filename}`,
-      filename: file.originalname,
-      fileType: getFileType(file.mimetype, file.originalname),
-      mimeType: file.mimetype,
-      size: file.size,
-    }));
-
-    res.json({ ok: true, attachments });
-  } catch (err: any) {
-    console.error('[upload] multiple error:', err.message);
+    res.json({ ok: true, attachments: files.map(serializeUploadedFile) });
+  } catch (err) {
+    console.error('[upload] multiple error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-// Multer & Upload error handling middleware
-router.use((err: any, _req: any, res: any, next: any) => {
+router.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (err instanceof multer.MulterError) {
-    if (err.code === 'LIMIT_FILE_SIZE') {
+    const mErr = err as { code?: string; message?: string };
+    if (mErr.code === 'LIMIT_FILE_SIZE') {
       return res.status(400).json({ error: 'File size limit exceeded (max 50MB)' });
     }
-    if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
+    if (mErr.code === 'LIMIT_FILE_COUNT' || mErr.code === 'LIMIT_UNEXPECTED_FILE') {
       return res.status(400).json({ error: 'Too many files uploaded (max 5)' });
     }
-    return res.status(400).json({ error: err.message });
+    return res.status(400).json({ error: mErr.message || 'File upload error' });
   }
   if (err) {
-    return res.status(400).json({ error: err.message || 'File upload error' });
+    return res.status(400).json({ error: getErrorMessage(err, 'File upload error') });
   }
   next();
 });

@@ -8,7 +8,17 @@ const CONN_COUNT_KEY = 'presence:connCount';
 const HEARTBEAT_TTL_MS = PRESENCE.HEARTBEAT_TTL_MS;
 const HEARTBEAT_REFRESH_MS = PRESENCE.HEARTBEAT_REFRESH_MS;
 
-export async function setPresence(userId: string, { status = 'online', currentRoom = null }: any) {
+export interface PresenceRecord {
+  status: string;
+  currentRoom: string | null;
+  lastSeen: number;
+  customStatus?: { emoji?: string; text?: string } | null;
+}
+
+export async function setPresence(
+  userId: string,
+  { status = 'online', currentRoom = null }: { status?: string; currentRoom?: string | null },
+) {
   const data = { status, currentRoom, lastSeen: Date.now() };
   await redis.hset(PRESENCE_KEY, userId, JSON.stringify(data));
   if (status === 'online') {
@@ -101,15 +111,15 @@ export async function getPresence(userId: string) {
   return raw ? JSON.parse(raw) : null;
 }
 
-export async function getPresenceMap() {
+export async function getPresenceMap(): Promise<Record<string, PresenceRecord>> {
   const onlineIds = await redis.smembers(ONLINE_SET);
   if (!onlineIds || onlineIds.length === 0) return {};
 
   const raw = await redis.hmget(PRESENCE_KEY, ...onlineIds);
-  const map: Record<string, any> = {};
+  const map: Record<string, PresenceRecord> = {};
   for (let i = 0; i < onlineIds.length; i++) {
     if (raw[i]) {
-      map[onlineIds[i]] = JSON.parse(raw[i]);
+      map[onlineIds[i]] = JSON.parse(raw[i]) as PresenceRecord;
     }
   }
   return map;

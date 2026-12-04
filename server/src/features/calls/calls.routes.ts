@@ -2,38 +2,46 @@ import { Router } from 'express';
 import mongoose from 'mongoose';
 import { CallLog } from './callLog.model';
 import { Room } from '../rooms/room.model';
+import { User } from '../auth/user.model';
 import { requireAuth } from '../../shared/middleware/auth';
 import { createNotification } from '../notifications/notifications.service';
+import { getErrorMessage } from '../../shared/utils/helpers';
 
 const router = Router();
 router.use(requireAuth);
 
-const DEFAULT_STUN_SERVERS = [
+interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+const DEFAULT_STUN_SERVERS: IceServerConfig[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
-export function buildIceServers() {
+export function buildIceServers(): IceServerConfig[] {
   if (process.env.ICE_SERVERS_JSON) {
     try {
       const parsed = JSON.parse(process.env.ICE_SERVERS_JSON);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
+        return parsed as IceServerConfig[];
       }
-    } catch (err: any) {
-      console.warn('[calls] invalid ICE_SERVERS_JSON:', err.message);
+    } catch (err) {
+      console.warn('[calls] invalid ICE_SERVERS_JSON:', getErrorMessage(err));
     }
   }
 
-  const servers: any[] = [...DEFAULT_STUN_SERVERS];
+  const servers: IceServerConfig[] = [...DEFAULT_STUN_SERVERS];
   if (process.env.TURN_URLS) {
     const urls = process.env.TURN_URLS.split(',')
       .map((u) => u.trim())
       .filter(Boolean);
     if (urls.length > 0) {
-      const turnEntry: any = { urls };
+      const turnEntry: IceServerConfig = { urls };
       if (process.env.TURN_USERNAME) turnEntry.username = process.env.TURN_USERNAME;
       if (process.env.TURN_CREDENTIAL) turnEntry.credential = process.env.TURN_CREDENTIAL;
       servers.push(turnEntry);
@@ -43,10 +51,41 @@ export function buildIceServers() {
   return servers;
 }
 
-/**
- * GET /api/calls/ice-servers
- * Return STUN/TURN ICE server configuration for WebRTC peer connections.
- */
+async function getMemberCallFilter(userId: string) {
+  const memberRooms = await Room.find({ 'members.user': userId }).select('_id').lean();
+  const memberRoomIds = memberRooms.map((r) => r._id);
+  return {
+    $or: [
+      { caller: userId },
+      { receiver: userId },
+      ...(memberRoomIds.length > 0 ? [{ room: { $in: memberRoomIds }, receiver: null }] : []),
+    ],
+  };
+}
+
+function dispatchMissedCallNotification(
+  receiverId: mongoose.Types.ObjectId | string,
+  callerId: mongoose.Types.ObjectId | string,
+  callerUsername: string | undefined,
+  type: string,
+  status: string,
+  logContext: string,
+) {
+  if (status !== 'missed' && status !== 'rejected') return;
+  const callTypeLabel = type === 'video' ? 'video call' : 'voice call';
+  const callerName = callerUsername || 'Someone';
+  const title = status === 'missed' ? `Missed ${callTypeLabel}` : `${callTypeLabel} declined`;
+
+  createNotification({
+    userId: receiverId,
+    actorId: callerId,
+    type: 'system',
+    title,
+    message: `${callerName} called you (${callTypeLabel}).`,
+    link: '/calls',
+  }).catch((e) => console.error(`[calls] ${logContext}:`, getErrorMessage(e)));
+}
+
 router.get('/ice-servers', (_req, res) => {
   res.json({
     iceServers: buildIceServers(),
@@ -54,23 +93,14 @@ router.get('/ice-servers', (_req, res) => {
   });
 });
 
-/**
- * GET /api/calls/history
- * Fetch call logs for current user (caller, receiver, or member of group room call).
- */
 router.get('/history', async (req, res) => {
   try {
     const userId = req.user.id;
     const userObjId = mongoose.Types.ObjectId.isValid(userId) ? new mongoose.Types.ObjectId(userId) : userId;
-    const memberRooms = await Room.find({ 'members.user': userId }).select('_id').lean();
-    const memberRoomIds = memberRooms.map((r: any) => r._id);
+    const accessFilter = await getMemberCallFilter(userId);
 
     const logs = await CallLog.find({
-      $or: [
-        { caller: userId },
-        { receiver: userId },
-        ...(memberRoomIds.length > 0 ? [{ room: { $in: memberRoomIds }, receiver: null }] : []),
-      ],
+      ...accessFilter,
       deletedFor: { $nin: [userObjId, userId] },
     })
       .sort({ createdAt: -1 })
@@ -79,27 +109,21 @@ router.get('/history', async (req, res) => {
       .populate('room', 'name')
       .limit(100);
 
-    const clientLogs = logs.map((l) => l.toClient(userId));
-    res.json({ logs: clientLogs });
+    res.json({ logs: logs.map((l) => l.toClient(userId)) });
   } catch (err) {
-    console.error('[calls] history error:', err.message);
+    console.error('[calls] history error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-/**
- * POST /api/calls/log
- * Create a new call log entry.
- */
 router.post('/log', async (req, res) => {
   try {
-    const { receiverId, roomId, type = 'voice', status = 'completed', durationSeconds = 0 } = req.body;
+    const { receiverId, roomId, type = 'voice', status = 'completed', durationSeconds = 0 } = req.body || {};
     const callerId = req.user.id;
 
     if (type && !['voice', 'video'].includes(type)) {
       return res.status(400).json({ error: "Invalid call type. Must be 'voice' or 'video'" });
     }
-
     if (status && !['completed', 'missed', 'rejected', 'cancelled'].includes(status)) {
       return res.status(400).json({ error: 'Invalid call status' });
     }
@@ -109,19 +133,9 @@ router.post('/log', async (req, res) => {
       return res.status(400).json({ error: 'durationSeconds must be a non-negative number' });
     }
 
-    let validReceiver = null;
-    if (receiverId && receiverId !== 'null' && receiverId !== 'undefined') {
-      if (mongoose.Types.ObjectId.isValid(receiverId)) {
-        validReceiver = receiverId;
-      }
-    }
-
-    let validRoom = null;
-    if (roomId && roomId !== 'null' && roomId !== 'undefined') {
-      if (mongoose.Types.ObjectId.isValid(roomId)) {
-        validRoom = roomId;
-      }
-    }
+    const validReceiver =
+      receiverId && mongoose.Types.ObjectId.isValid(receiverId) ? String(receiverId) : null;
+    const validRoom = roomId && mongoose.Types.ObjectId.isValid(roomId) ? String(roomId) : null;
 
     if (!validReceiver && !validRoom) {
       return res.status(400).json({ error: 'Valid receiverId or roomId is required' });
@@ -129,7 +143,6 @@ router.post('/log', async (req, res) => {
 
     let effectiveReceiverId = validReceiver;
     if (!effectiveReceiverId && validRoom) {
-      const { Room } = await import('../rooms/room.model');
       const room = await Room.findById(validRoom);
       if (room?.isDM) {
         const partner = (room.members || []).find((m) => m.user.toString() !== callerId);
@@ -140,19 +153,14 @@ router.post('/log', async (req, res) => {
     }
 
     if (effectiveReceiverId) {
-      const { User } = await import('../auth/user.model');
-      const receiverUser = await User.findById(effectiveReceiverId);
-      const callerUser = await User.findById(callerId);
-      if (
-        receiverUser &&
-        (receiverUser.privacySettings?.blockedUsers || []).some((id: any) => id.toString() === callerId)
-      ) {
+      const [receiverUser, callerUser] = await Promise.all([
+        User.findById(effectiveReceiverId),
+        User.findById(callerId),
+      ]);
+      if ((receiverUser?.privacySettings?.blockedUsers || []).some((id) => id.toString() === callerId)) {
         return res.status(403).json({ error: 'You cannot call this user' });
       }
-      if (
-        callerUser &&
-        (callerUser.privacySettings?.blockedUsers || []).some((id: any) => id.toString() === effectiveReceiverId)
-      ) {
+      if ((callerUser?.privacySettings?.blockedUsers || []).some((id) => id.toString() === effectiveReceiverId)) {
         return res.status(400).json({ error: 'You have blocked this user' });
       }
     }
@@ -171,38 +179,29 @@ router.post('/log', async (req, res) => {
       .populate('receiver', 'username name profileImage')
       .populate('room', 'name');
 
-    if (validReceiver && (log.status === 'missed' || log.status === 'rejected')) {
-      const callTypeLabel = log.type === 'video' ? 'video call' : 'voice call';
-      const callerName = req.user.username || 'Someone';
-      const title = log.status === 'missed' ? `Missed ${callTypeLabel}` : `${callTypeLabel} declined`;
-      const message = `${callerName} called you (${callTypeLabel}).`;
-
-      createNotification({
-        userId: validReceiver,
-        actorId: callerId,
-        type: 'system',
-        title,
-        message,
-        link: '/calls',
-      }).catch((e) => console.error('[calls] notification error:', e.message));
+    if (validReceiver) {
+      dispatchMissedCallNotification(
+        validReceiver,
+        callerId,
+        req.user.username,
+        log.type,
+        log.status,
+        'notification error',
+      );
     }
 
-    res.status(201).json({ log: populated.toClient(callerId) });
+    res.status(201).json({ log: populated?.toClient(callerId) });
   } catch (err) {
-    console.error('[calls] log error:', err.message);
+    console.error('[calls] log error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-/**
- * PUT /api/calls/log/:logId
- * Update call duration and status on call end.
- */
 router.put('/log/:logId', async (req, res) => {
   try {
     const userId = req.user.id;
-    const { logId } = req.params;
-    const { durationSeconds, status } = req.body;
+    const logId = String(req.params.logId);
+    const { durationSeconds, status } = req.body || {};
 
     if (!mongoose.Types.ObjectId.isValid(logId)) {
       return res.status(400).json({ error: 'Invalid log ID' });
@@ -212,7 +211,6 @@ router.put('/log/:logId', async (req, res) => {
       _id: logId,
       $or: [{ caller: userId }, { receiver: userId }],
     });
-
     if (!log) {
       return res.status(404).json({ error: 'Call log not found' });
     }
@@ -236,94 +234,57 @@ router.put('/log/:logId', async (req, res) => {
       .populate('receiver', 'username name profileImage')
       .populate('room', 'name');
 
-    if (log.receiver && (log.status === 'missed' || log.status === 'rejected')) {
-      const callTypeLabel = log.type === 'video' ? 'video call' : 'voice call';
-      const callerName = req.user.username || 'Someone';
-      const title = log.status === 'missed' ? `Missed ${callTypeLabel}` : `${callTypeLabel} declined`;
-      const message = `${callerName} called you (${callTypeLabel}).`;
-      const receiverId = (log.receiver as any)?._id || log.receiver;
-      const callerId = (log.caller as any)?._id || log.caller;
-
-      createNotification({
-        userId: receiverId,
-        actorId: callerId,
-        type: 'system',
-        title,
-        message,
-        link: '/calls',
-      }).catch((e) => console.error('[calls] notification update error:', e.message));
+    if (log.receiver) {
+      dispatchMissedCallNotification(
+        log.receiver,
+        log.caller,
+        req.user.username,
+        log.type,
+        log.status,
+        'notification update error',
+      );
     }
 
-    res.json({ log: populated.toClient(userId) });
+    res.json({ log: populated?.toClient(userId) });
   } catch (err) {
-    console.error('[calls] update error:', err.message);
+    console.error('[calls] update error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-/**
- * DELETE /api/calls/history
- * Clear call history for current user.
- */
 router.delete('/history', async (req, res) => {
   try {
     const userId = req.user.id;
     const userObjId = mongoose.Types.ObjectId.isValid(userId) ? new mongoose.Types.ObjectId(userId) : userId;
-    const memberRooms = await Room.find({ 'members.user': userId }).select('_id').lean();
-    const memberRoomIds = memberRooms.map((r: any) => r._id);
-    await CallLog.updateMany(
-      {
-        $or: [
-          { caller: userId },
-          { receiver: userId },
-          ...(memberRoomIds.length > 0 ? [{ room: { $in: memberRoomIds }, receiver: null }] : []),
-        ],
-      },
-      { $addToSet: { deletedFor: userObjId } }
-    );
+    const accessFilter = await getMemberCallFilter(userId);
+    await CallLog.updateMany(accessFilter, { $addToSet: { deletedFor: userObjId } });
     res.json({ ok: true });
   } catch (err) {
-    console.error('[calls] clear error:', err.message);
+    console.error('[calls] clear error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-/**
- * DELETE /api/calls/history/:logId
- * Soft-delete a single call log entry for the current user.
- */
 router.delete('/history/:logId', async (req, res) => {
   try {
     const userId = req.user.id;
-    const { logId } = req.params;
+    const logId = String(req.params.logId);
     if (!mongoose.Types.ObjectId.isValid(logId)) {
       return res.status(400).json({ error: 'Invalid log ID' });
     }
 
-    const memberRooms = await Room.find({ 'members.user': userId }).select('_id').lean();
-    const memberRoomIds = memberRooms.map((r: any) => r._id);
-
-    const log = await CallLog.findOne({
-      _id: logId,
-      $or: [
-        { caller: userId },
-        { receiver: userId },
-        ...(memberRoomIds.length > 0 ? [{ room: { $in: memberRoomIds }, receiver: null }] : []),
-      ],
-    });
-
+    const accessFilter = await getMemberCallFilter(userId);
+    const log = await CallLog.findOne({ _id: logId, ...accessFilter });
     if (!log) {
       return res.status(404).json({ error: 'Call log not found' });
     }
 
     const userObjId = mongoose.Types.ObjectId.isValid(userId) ? new mongoose.Types.ObjectId(userId) : userId;
-    await CallLog.findByIdAndUpdate(logId, {
-      $addToSet: { deletedFor: userObjId },
-    });
+    await CallLog.findByIdAndUpdate(logId, { $addToSet: { deletedFor: userObjId } });
 
     res.json({ ok: true, logId });
   } catch (err) {
-    console.error('[calls] single delete error:', err.message);
+    console.error('[calls] single delete error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });

@@ -39,7 +39,7 @@ statusSchema.methods.toClient = function () {
     mediaUrl: this.mediaUrl,
     mediaType: this.mediaType || 'image',
     caption: this.caption || '',
-    viewers: (this.viewers || []).map((v: any) => ({
+    viewers: (this.viewers || []).map((v) => ({
       user: v.user && typeof v.user === 'object' && v.user._id
         ? {
             id: v.user._id.toString(),

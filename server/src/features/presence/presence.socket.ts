@@ -1,39 +1,65 @@
+import type { Server, Socket } from 'socket.io';
 import { User } from '../auth/user.model';
 import { Room } from '../rooms/room.model';
 import { Message } from '../messages/message.model';
+import { getErrorMessage } from '../../shared/utils/helpers';
 import {
   getPresenceMap,
   setTyping,
   removeTyping,
+  type PresenceRecord,
 } from './presence.service';
 import { setLastRead } from '../messages/readReceipts.service';
 
-export function registerPresenceHandlers(socket, io, { joined }) {
-  socket.on('user:typing', async ({ roomId }) => {
+interface LeanPrivacyUser {
+  username?: string;
+  privacySettings?: {
+    showOnlineStatus?: boolean;
+    online?: string;
+    lastSeen?: string;
+    readReceipts?: boolean;
+    blockedUsers?: { toString(): string }[];
+  };
+}
+
+interface LeanRoomMember {
+  user: { toString(): string };
+}
+
+async function isDMBlockedForTyping(roomId: string, currentUserId: string): Promise<boolean> {
+  const room = await Room.findById(roomId).select('isDM members').lean<{
+    isDM?: boolean;
+    members?: LeanRoomMember[];
+  } | null>();
+  if (!room?.isDM) return false;
+
+  const partner = (room.members || []).find((m) => m.user.toString() !== currentUserId);
+  if (!partner) return false;
+
+  const partnerId = partner.user.toString();
+  const [sender, receiver] = await Promise.all([
+    User.findById(currentUserId).select('privacySettings').lean<LeanPrivacyUser | null>(),
+    User.findById(partnerId).select('privacySettings').lean<LeanPrivacyUser | null>(),
+  ]);
+
+  const blockedByReceiver = (receiver?.privacySettings?.blockedUsers || []).some(
+    (id) => id.toString() === currentUserId,
+  );
+  const blockedBySender = (sender?.privacySettings?.blockedUsers || []).some(
+    (id) => id.toString() === partnerId,
+  );
+  return blockedByReceiver || blockedBySender;
+}
+
+export function registerPresenceHandlers(
+  socket: Socket,
+  _io: Server,
+  { joined }: { joined: Set<string> },
+) {
+  socket.on('user:typing', async ({ roomId }: { roomId: string }) => {
     try {
       if (!joined.has(roomId)) return;
-
-      // If DM room, check blocking
-      const room = (await Room.findById(roomId).select('isDM members').lean()) as any;
-      if (room?.isDM) {
-        const partner = (room.members || []).find((m: any) => m.user.toString() !== socket.user.id);
-        if (partner) {
-          const partnerId = partner.user.toString();
-          const [sender, receiver] = await Promise.all([
-            User.findById(socket.user.id).select('privacySettings').lean() as any,
-            User.findById(partnerId).select('privacySettings').lean() as any,
-          ]);
-          const blockedByReceiver = (receiver?.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === socket.user.id
-          );
-          const blockedBySender = (sender?.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === partnerId
-          );
-          if (blockedByReceiver || blockedBySender) {
-            return; // Suppress typing event if blocked
-          }
-        }
-      }
+      if (await isDMBlockedForTyping(roomId, socket.user.id)) return;
 
       await setTyping(roomId, socket.user.id, 3000);
       socket.to(roomId).emit('user:typing', {
@@ -45,70 +71,49 @@ export function registerPresenceHandlers(socket, io, { joined }) {
           profileImage: socket.user.profileImage || '',
         },
       });
-    } catch (err: any) {
-      console.error('[socket] user:typing error:', err.message);
+    } catch (err) {
+      console.error('[socket] user:typing error:', getErrorMessage(err));
     }
   });
 
-  socket.on('user:stopped-typing', async ({ roomId }) => {
+  socket.on('user:stopped-typing', async ({ roomId }: { roomId: string }) => {
     try {
       if (!joined.has(roomId)) return;
-
-      // If DM room, check blocking
-      const room = (await Room.findById(roomId).select('isDM members').lean()) as any;
-      if (room?.isDM) {
-        const partner = (room.members || []).find((m: any) => m.user.toString() !== socket.user.id);
-        if (partner) {
-          const partnerId = partner.user.toString();
-          const [sender, receiver] = await Promise.all([
-            User.findById(socket.user.id).select('privacySettings').lean() as any,
-            User.findById(partnerId).select('privacySettings').lean() as any,
-          ]);
-          const blockedByReceiver = (receiver?.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === socket.user.id
-          );
-          const blockedBySender = (sender?.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === partnerId
-          );
-          if (blockedByReceiver || blockedBySender) {
-            return;
-          }
-        }
-      }
+      if (await isDMBlockedForTyping(roomId, socket.user.id)) return;
 
       await removeTyping(roomId, socket.user.id);
       socket.to(roomId).emit('user:stopped-typing', {
         roomId,
         userId: socket.user.id,
       });
-    } catch (err: any) {
-      console.error('[socket] user:stopped-typing error:', err.message);
+    } catch (err) {
+      console.error('[socket] user:stopped-typing error:', getErrorMessage(err));
     }
   });
 
-  socket.on('message:read', async ({ roomId, lastReadMessageId }) => {
+  socket.on('message:read', async ({ roomId, lastReadMessageId }: { roomId: string; lastReadMessageId: string }) => {
     try {
       if (!joined.has(roomId)) return;
 
-      // Check user's read receipts privacy setting
-      const user = (await User.findById(socket.user.id).select('privacySettings').lean()) as any;
+      const [user, room] = await Promise.all([
+        User.findById(socket.user.id).select('privacySettings').lean<LeanPrivacyUser | null>(),
+        Room.findById(roomId).select('isDM members').lean<{
+          isDM?: boolean;
+          members?: LeanRoomMember[];
+        } | null>(),
+      ]);
+
       const readReceiptsEnabled = user?.privacySettings?.readReceipts !== false;
+      if (!readReceiptsEnabled && room?.isDM) return;
 
-      // Check if room is DM
-      const room = (await Room.findById(roomId).select('isDM members').lean()) as any;
-
-      // If user disabled read receipts and it's a 1-to-1 DM, do not emit read receipt
-      if (!readReceiptsEnabled && room?.isDM) {
-        return;
-      }
-
-      // If DM, also check if blocked
       if (room?.isDM) {
-        const partner = (room.members || []).find((m: any) => m.user.toString() !== socket.user.id);
+        const partner = (room.members || []).find((m) => m.user.toString() !== socket.user.id);
         if (partner) {
-          const partnerUser = (await User.findById(partner.user).select('privacySettings').lean()) as any;
+          const partnerUser = await User.findById(partner.user)
+            .select('privacySettings')
+            .lean<LeanPrivacyUser | null>();
           const blocked = (partnerUser?.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === socket.user.id
+            (id) => id.toString() === socket.user.id,
           );
           if (blocked) return;
         }
@@ -116,7 +121,6 @@ export function registerPresenceHandlers(socket, io, { joined }) {
 
       await setLastRead(roomId, socket.user.id, lastReadMessageId);
 
-      // Persist deliveryStatus 'read' in MongoDB
       if (lastReadMessageId) {
         try {
           await Message.updateMany(
@@ -128,10 +132,10 @@ export function registerPresenceHandlers(socket, io, { joined }) {
             {
               $set: { deliveryStatus: 'read', readAt: new Date() },
               $addToSet: { readBy: { user: socket.user.id, readAt: new Date() } },
-            }
+            },
           );
-        } catch (dbErr: any) {
-          console.error('[presence] error updating read deliveryStatus:', dbErr.message);
+        } catch (dbErr) {
+          console.error('[presence] error updating read deliveryStatus:', getErrorMessage(dbErr));
         }
       }
 
@@ -140,58 +144,52 @@ export function registerPresenceHandlers(socket, io, { joined }) {
         userId: socket.user.id,
         lastReadMessageId,
       });
-    } catch (err: any) {
-      console.error('[socket] message:read error:', err.message);
+    } catch (err) {
+      console.error('[socket] message:read error:', getErrorMessage(err));
     }
   });
 
-  socket.on('presence:request-map', async (ack) => {
+  socket.on('presence:request-map', async (ack?: (map: Record<string, PresenceRecord & { username: string }>) => void) => {
     try {
       const map = await getPresenceMap();
-      const enriched: Record<string, any> = {};
+      const enriched: Record<string, PresenceRecord & { username: string }> = {};
 
-      const currentUser = (await User.findById(socket.user.id).select('privacySettings').lean()) as any;
+      const currentUser = await User.findById(socket.user.id)
+        .select('privacySettings')
+        .lean<LeanPrivacyUser | null>();
       const currentBlockedSet = new Set(
-        (currentUser?.privacySettings?.blockedUsers || []).map((id: any) => id.toString())
+        (currentUser?.privacySettings?.blockedUsers || []).map((id) => id.toString()),
       );
 
       for (const [userId, pres] of Object.entries(map)) {
         if (userId === socket.user.id) {
-          enriched[userId] = { ...(pres as any), username: socket.user.username };
+          enriched[userId] = { ...pres, username: socket.user.username };
           continue;
         }
+        if (currentBlockedSet.has(userId)) continue;
 
-        // If current user blocked this target user, hide their presence
-        if (currentBlockedSet.has(userId)) {
-          continue;
-        }
-
-        const user: any = await User.findById(userId).select('username privacySettings').lean();
+        const user = await User.findById(userId)
+          .select('username privacySettings')
+          .lean<LeanPrivacyUser | null>();
         if (!user) continue;
 
-        // If target user blocked current user, hide presence
         const hasBlockedCurrent = (user.privacySettings?.blockedUsers || []).some(
-          (id: any) => id.toString() === socket.user.id
+          (id) => id.toString() === socket.user.id,
         );
-        if (hasBlockedCurrent) {
-          continue;
-        }
+        if (hasBlockedCurrent) continue;
 
-        // WhatsApp privacy check: showOnlineStatus & online visibility
         const showOnline = user.privacySettings?.showOnlineStatus !== false;
         const onlineRule = user.privacySettings?.online || 'everyone';
         const lastSeenRule = user.privacySettings?.lastSeen || 'everyone';
-        const isOnlineHidden = !showOnline || (onlineRule === 'same_as_last_seen' && lastSeenRule === 'nobody');
-
-        if (isOnlineHidden) {
+        if (!showOnline || (onlineRule === 'same_as_last_seen' && lastSeenRule === 'nobody')) {
           continue;
         }
 
-        enriched[userId] = { ...(pres as any), username: user?.username || 'unknown' };
+        enriched[userId] = { ...pres, username: user.username || 'unknown' };
       }
       ack?.(enriched);
-    } catch (err: any) {
-      console.error('[socket] presence:request-map error:', err.message);
+    } catch (err) {
+      console.error('[socket] presence:request-map error:', getErrorMessage(err));
       ack?.({});
     }
   });

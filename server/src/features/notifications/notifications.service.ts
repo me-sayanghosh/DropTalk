@@ -1,6 +1,19 @@
+import type mongoose from 'mongoose';
 import { Notification } from './notification.model';
 import { User } from '../auth/user.model';
 import { getIO } from '../../shared/socket/index';
+import { getErrorMessage } from '../../shared/utils/helpers';
+
+export interface CreateNotificationInput {
+  userId: mongoose.Types.ObjectId | string;
+  actorId?: mongoose.Types.ObjectId | string | null;
+  type: 'mention' | 'dm' | 'reaction' | 'system' | 'channel';
+  title: string;
+  message?: string;
+  link?: string;
+  roomId?: mongoose.Types.ObjectId | string | null;
+  messageId?: mongoose.Types.ObjectId | string | null;
+}
 
 export async function createNotification({
   userId,
@@ -11,11 +24,10 @@ export async function createNotification({
   link = '',
   roomId = null,
   messageId = null,
-}) {
+}: CreateNotificationInput) {
   try {
     if (!userId || userId.toString() === actorId?.toString()) return null;
 
-    // Check user's notification preferences
     const recipient = await User.findById(userId).select('notificationSettings').lean();
     if (recipient?.notificationSettings) {
       const { groupNotifications = true, directNotifications = true } = recipient.notificationSettings;
@@ -37,15 +49,10 @@ export async function createNotification({
     const populated = await Notification.findById(doc._id).populate('actor', 'username profileImage');
     const clientPayload = populated ? populated.toClient() : doc.toClient();
 
-    // Push socket event to user's personal room
-    const io = getIO();
-    if (io) {
-      io.to(`user:${userId.toString()}`).emit('notification:new', clientPayload);
-    }
-
+    getIO()?.to(`user:${userId.toString()}`).emit('notification:new', clientPayload);
     return clientPayload;
   } catch (err) {
-    console.error('[notifications] create error:', err.message);
+    console.error('[notifications] create error:', getErrorMessage(err));
     return null;
   }
 }
