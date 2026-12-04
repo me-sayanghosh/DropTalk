@@ -1,23 +1,37 @@
 import { useState } from 'react';
-import { Video, Phone } from 'lucide-react';
+import { Video, Phone, Trash2 } from 'lucide-react';
 import { formatCardTime, formatDurationLabel } from '../../../shared/utils/dateUtils';
 import { CallLogSkeleton } from '../../../shared/components/ui/SkeletonLoaders';
 import { CallDirectionIcon } from './CallDirectionIcon';
+import {
+  filterCallLogs,
+  startCallFromLog,
+  type CallFilterType,
+  type StartCallFn,
+} from '../utils/callHelpers';
+import type { CallLog } from '../../../types';
 
-export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStartCall, onClearHistory, onDeleteLog }: any) {
+interface CallLogsPanelProps {
+  logs?: CallLog[];
+  loading?: boolean;
+  onSelectLog?: (log: CallLog) => void;
+  onStartCall?: StartCallFn;
+  onClearHistory?: () => void;
+  onDeleteLog?: (logId: string) => void;
+}
+
+export default function CallLogsPanel({
+  logs = [],
+  loading,
+  onSelectLog,
+  onStartCall,
+  onClearHistory,
+  onDeleteLog,
+}: CallLogsPanelProps) {
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState('all'); // 'all' | 'missed' | 'voice' | 'video'
+  const [filter, setFilter] = useState<CallFilterType>('all');
 
-  const filteredLogs = logs.filter((log) => {
-    const partnerName = log.partner?.name || log.partner?.username || 'Unknown User';
-    const matchesSearch = partnerName.toLowerCase().includes(search.toLowerCase().replace(/^@/, ''));
-    if (!matchesSearch) return false;
-
-    if (filter === 'missed') return log.status === 'missed' || log.status === 'rejected';
-    if (filter === 'voice') return log.type === 'voice';
-    if (filter === 'video') return log.type === 'video';
-    return true;
-  });
+  const filteredLogs = filterCallLogs(logs, search, filter);
 
   return (
     <div className="call-panel">
@@ -125,34 +139,21 @@ export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStart
                           className="call-action-btn"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (log.roomId && !log.receiverId) {
-                              onStartCall?.(null, log.roomId, false, log.partner);
-                            } else {
-                              onStartCall?.(log.partner.id, null, false, log.partner);
-                            }
+                            startCallFromLog(log, false, onStartCall);
                           }}
                           title={`Voice call ${partnerName}`}
                         >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                            <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
-                          </svg>
+                          <Phone size={14} />
                         </button>
                         <button
                           className="call-action-btn video-btn"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (log.roomId && !log.receiverId) {
-                              onStartCall?.(null, log.roomId, true, log.partner);
-                            } else {
-                              onStartCall?.(log.partner.id, null, true, log.partner);
-                            }
+                            startCallFromLog(log, true, onStartCall);
                           }}
                           title={`Video call ${partnerName}`}
                         >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                            <polygon points="23 7 16 12 23 17 23 7" />
-                            <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
-                          </svg>
+                          <Video size={14} />
                         </button>
                         {onDeleteLog && (
                           <button
@@ -163,10 +164,7 @@ export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStart
                             }}
                             title="Delete call log"
                           >
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                              <polyline points="3 6 5 6 21 6" />
-                              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                            </svg>
+                            <Trash2 size={14} />
                           </button>
                         )}
                       </div>

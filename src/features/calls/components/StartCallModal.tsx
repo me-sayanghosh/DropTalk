@@ -1,10 +1,18 @@
 import { useState, useEffect } from 'react';
 import { api } from '../../../shared/utils/api';
+import type { Room, User } from '../../../types';
+import type { StartCallFn } from '../utils/callHelpers';
 
-export default function StartCallModal({ isOpen, onClose, onStartCall }: any) {
+interface StartCallModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onStartCall?: StartCallFn;
+}
+
+export default function StartCallModal({ isOpen, onClose, onStartCall }: StartCallModalProps) {
   const [search, setSearch] = useState('');
-  const [contacts, setContacts] = useState<any[]>([]);
-  const [searchResults, setSearchResults] = useState<any[]>([]);
+  const [contacts, setContacts] = useState<User[]>([]);
+  const [searchResults, setSearchResults] = useState<User[]>([]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -21,12 +29,10 @@ export default function StartCallModal({ isOpen, onClose, onStartCall }: any) {
     async function fetchContacts() {
       try {
         setLoading(true);
-        // Fetch users/conversations from API
-        const res = await api.get('/dm/conversations');
-        const convos = res.data.conversations || [];
-        const partners = convos
-          .map((c: any) => c.partner)
-          .filter(Boolean);
+        const res = await api.get<{ conversations?: Room[] }>('/dm/conversations');
+        const partners = (res.data.conversations || [])
+          .map((c) => c.partner)
+          .filter((p): p is User => Boolean(p));
         setContacts(partners);
       } catch (err) {
         console.warn('Failed to load call contacts:', err);
@@ -44,7 +50,7 @@ export default function StartCallModal({ isOpen, onClose, onStartCall }: any) {
     }
     const timer = setTimeout(async () => {
       try {
-        const res = await api.get(`/auth/users/search?q=${encodeURIComponent(search.trim())}`);
+        const res = await api.get<{ users?: User[] }>(`/auth/users/search?q=${encodeURIComponent(search.trim())}`);
         if (res.data?.users) {
           setSearchResults(res.data.users);
         }

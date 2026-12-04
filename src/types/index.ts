@@ -176,12 +176,26 @@ export interface Message {
   keyId?: string;
 }
 
+export interface CallPartner {
+  id?: string | null;
+  _id?: string;
+  username: string;
+  name?: string;
+  profileImage?: string;
+  avatar?: string;
+}
+
 export interface CallLog {
   id: string;
   _id?: string;
-  caller: User | string;
-  receiver?: User | string;
-  room?: Room | string;
+  caller?: User | string;
+  callerId?: string | null;
+  receiver?: User | string | null;
+  receiverId?: string | null;
+  room?: Room | string | null;
+  roomId?: string | null;
+  partner?: CallPartner | null;
+  direction?: 'outgoing' | 'incoming';
   type: CallType;
   status: CallStatus;
   durationSeconds?: number;

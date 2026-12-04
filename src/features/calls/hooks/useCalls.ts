@@ -1,35 +1,33 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../../../shared/utils/api';
-import { User, CallLog, CallType, CallStatus } from '../../../types';
+import type { User, CallLog, CallType, CallStatus } from '../../../types';
+
+interface RecentLogEntry {
+  receiverId: string | null;
+  roomId: string | null;
+  type: CallType;
+  timestamp: number;
+}
 
 /**
- * Collapse near-identical call logs.
- * Two logs are considered duplicates when they share the same
- * partner id + call type + status and were created within 60 seconds
- * of each other. The most recent entry in each group is kept.
- * Logs are assumed to arrive sorted newest-first.
+ * Collapse near-identical logs sharing partner, type, and status within 60 seconds.
  */
-function deduplicateLogs(logs: any[]): any[] {
-  const seen = new Map<string, any>();
-  const result: any[] = [];
+function deduplicateLogs(logs: CallLog[]): CallLog[] {
+  const seen = new Map<string, CallLog>();
+  const result: CallLog[] = [];
 
   for (const log of logs) {
     const partnerId = log.partner?.id || log.receiverId || '_none';
-    const ts = new Date(log.createdAt).getTime();
-    // Round timestamp to the nearest 60-second bucket
+    const ts = log.createdAt ? new Date(log.createdAt).getTime() : 0;
     const bucket = Math.floor(ts / 60000);
-    const key = `${partnerId}::${log.type}::${log.status}::${bucket}`;
+    const suffix = `${log.type}::${log.status}`;
 
-    // Also check the adjacent bucket (±1 min) to catch entries that straddle
-    // a bucket boundary (e.g. 23:39:58 and 23:40:02)
-    const keyPrev = `${partnerId}::${log.type}::${log.status}::${bucket - 1}`;
-    const keyNext = `${partnerId}::${log.type}::${log.status}::${bucket + 1}`;
+    const hasAdjacentMatch = [bucket, bucket - 1, bucket + 1].some((b) =>
+      seen.has(`${partnerId}::${suffix}::${b}`),
+    );
+    if (hasAdjacentMatch) continue;
 
-    if (seen.has(key) || seen.has(keyPrev) || seen.has(keyNext)) {
-      continue; // duplicate — skip
-    }
-
-    seen.set(key, log);
+    seen.set(`${partnerId}::${suffix}::${bucket}`, log);
     result.push(log);
   }
 
@@ -37,17 +35,16 @@ function deduplicateLogs(logs: any[]): any[] {
 }
 
 export function useCalls(user?: User | null) {
-  const [callLogs, setCallLogs] = useState<any[]>([]);
+  const [callLogs, setCallLogs] = useState<CallLog[]>([]);
   const [loading, setLoading] = useState(false);
-  const recentLogRef = useRef<any>(null);
+  const recentLogRef = useRef<RecentLogEntry | null>(null);
 
   const fetchCallLogs = useCallback(async () => {
     if (!user) return;
     try {
       setLoading(true);
-      const res = await api.get('/calls/history');
-      const fetched = res.data.logs || [];
-      setCallLogs(deduplicateLogs(fetched));
+      const res = await api.get<{ logs?: CallLog[] }>('/calls/history');
+      setCallLogs(deduplicateLogs(res.data.logs || []));
     } catch (err) {
       console.warn('Failed to fetch call logs:', err);
       setCallLogs([]);
@@ -75,7 +72,6 @@ export function useCalls(user?: User | null) {
       durationSeconds?: number;
     }) => {
       try {
-        // Guard against rapid-fire duplicate clicks (same target within 5 s)
         const now = Date.now();
         const recent = recentLogRef.current;
         if (
@@ -94,41 +90,42 @@ export function useCalls(user?: User | null) {
           timestamp: now,
         };
 
-        const res = await api.post('/calls/log', {
+        const res = await api.post<{ log?: CallLog }>('/calls/log', {
           receiverId,
           roomId,
           type,
           status,
           durationSeconds,
         });
-        if (res.data.log) {
+        const newLog = res.data.log;
+        if (newLog) {
           setCallLogs((prev) => {
-            // Avoid duplicate by ID (e.g. if fetchCallLogs ran concurrently)
-            if (prev.some((l) => l.id === res.data.log.id)) return prev;
-            return deduplicateLogs([res.data.log, ...prev]);
+            if (prev.some((l) => l.id === newLog.id)) return prev;
+            return deduplicateLogs([newLog, ...prev]);
           });
-          return res.data.log;
+          return newLog;
         }
       } catch (err) {
         console.error('Failed to log call:', err);
       }
     },
-    []
+    [],
   );
 
   const updateCallLog = useCallback(
     async (logId: string, { durationSeconds, status }: { durationSeconds?: number; status?: CallStatus }) => {
       try {
-        const res = await api.put(`/calls/log/${logId}`, { durationSeconds, status });
-        if (res.data?.log) {
-          setCallLogs((prev) => prev.map((l) => (l.id === logId ? res.data.log : l)));
-          return res.data.log;
+        const res = await api.put<{ log?: CallLog }>(`/calls/log/${logId}`, { durationSeconds, status });
+        const updated = res.data?.log;
+        if (updated) {
+          setCallLogs((prev) => prev.map((l) => (l.id === logId ? updated : l)));
+          return updated;
         }
       } catch (err) {
         console.error('Failed to update call log:', err);
       }
     },
-    []
+    [],
   );
 
   const deleteCallLog = useCallback(async (logId: string) => {
