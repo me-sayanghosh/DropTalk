@@ -104,8 +104,8 @@ router.get('/history', async (req, res) => {
       deletedFor: { $nin: [userObjId, userId] },
     })
       .sort({ createdAt: -1 })
-      .populate('caller', 'username name profileImage')
-      .populate('receiver', 'username name profileImage')
+      .populate('caller', 'username name profileImage privacySettings')
+      .populate('receiver', 'username name profileImage privacySettings')
       .populate('room', 'name')
       .limit(100);
 
@@ -142,9 +142,17 @@ router.post('/log', async (req, res) => {
     }
 
     let effectiveReceiverId = validReceiver;
-    if (!effectiveReceiverId && validRoom) {
+    if (validRoom) {
       const room = await Room.findById(validRoom);
-      if (room?.isDM) {
+      if (!room) {
+        return res.status(404).json({ error: 'Room not found' });
+      }
+      const isMember = (room.members || []).some((m) => m.user.toString() === callerId);
+      const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === callerId);
+      if (!isMember || isBanned) {
+        return res.status(403).json({ error: 'Not a member of this room' });
+      }
+      if (!effectiveReceiverId && room.isDM) {
         const partner = (room.members || []).find((m) => m.user.toString() !== callerId);
         if (partner) {
           effectiveReceiverId = partner.user.toString();
@@ -167,7 +175,7 @@ router.post('/log', async (req, res) => {
 
     const log = await CallLog.create({
       caller: callerId,
-      receiver: validReceiver,
+      receiver: effectiveReceiverId,
       room: validRoom,
       type: type === 'video' ? 'video' : 'voice',
       status: status || 'completed',
@@ -175,13 +183,13 @@ router.post('/log', async (req, res) => {
     });
 
     const populated = await CallLog.findById(log._id)
-      .populate('caller', 'username name profileImage')
-      .populate('receiver', 'username name profileImage')
+      .populate('caller', 'username name profileImage privacySettings')
+      .populate('receiver', 'username name profileImage privacySettings')
       .populate('room', 'name');
 
-    if (validReceiver) {
+    if (effectiveReceiverId) {
       dispatchMissedCallNotification(
-        validReceiver,
+        effectiveReceiverId,
         callerId,
         req.user.username,
         log.type,
@@ -230,15 +238,16 @@ router.put('/log/:logId', async (req, res) => {
     await log.save();
 
     const populated = await CallLog.findById(log._id)
-      .populate('caller', 'username name profileImage')
-      .populate('receiver', 'username name profileImage')
+      .populate('caller', 'username name profileImage privacySettings')
+      .populate('receiver', 'username name profileImage privacySettings')
       .populate('room', 'name');
 
-    if (log.receiver) {
+    if (log.receiver && log.caller.toString() === userId) {
+      const callerObj = populated?.caller as { username?: string } | undefined;
       dispatchMissedCallNotification(
         log.receiver,
         log.caller,
-        req.user.username,
+        callerObj?.username || req.user.username,
         log.type,
         log.status,
         'notification update error',

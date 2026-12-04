@@ -28,11 +28,24 @@ export async function createNotification({
   try {
     if (!userId || userId.toString() === actorId?.toString()) return null;
 
-    const recipient = await User.findById(userId).select('notificationSettings').lean();
+    const recipient = await User.findById(userId).select('notificationSettings privacySettings.blockedUsers').lean();
     if (recipient?.notificationSettings) {
       const { groupNotifications = true, directNotifications = true } = recipient.notificationSettings;
-      if (type === 'mention' && !groupNotifications) return null;
+      if ((type === 'mention' || type === 'channel' || type === 'reaction') && !groupNotifications) {
+        return null;
+      }
       if (type === 'dm' && !directNotifications) return null;
+    }
+    if (actorId) {
+      const recipientBlockedActor = (recipient?.privacySettings?.blockedUsers || []).some(
+        (id: { toString(): string }) => id.toString() === String(actorId),
+      );
+      if (recipientBlockedActor) return null;
+      const actor = await User.findById(actorId).select('privacySettings.blockedUsers').lean();
+      const actorBlockedRecipient = (actor?.privacySettings?.blockedUsers || []).some(
+        (id: { toString(): string }) => id.toString() === String(userId),
+      );
+      if (actorBlockedRecipient) return null;
     }
 
     const doc = await Notification.create({

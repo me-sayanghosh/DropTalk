@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { requireAuth } from '../../shared/middleware/auth';
 import { Notification } from './notification.model';
 import { User } from '../auth/user.model';
@@ -38,6 +39,9 @@ router.put('/read-all', async (req, res) => {
 
 router.put('/:id/read', async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid notification ID' });
+    }
     const notif = await Notification.findOne({ _id: req.params.id, user: req.user.id });
     if (!notif) return res.status(404).json({ error: 'Notification not found' });
 
@@ -63,7 +67,7 @@ router.delete('/clear-all', async (req, res) => {
 
 router.delete('/room/:roomId', async (req, res) => {
   try {
-    await Notification.deleteMany({ user: req.user.id, roomId: req.params.roomId });
+    await Notification.deleteMany({ user: req.user.id, roomId: String(req.params.roomId) });
     res.json({ ok: true });
   } catch (err) {
     console.error('[notifications] room-clear error:', getErrorMessage(err));
@@ -73,6 +77,9 @@ router.delete('/room/:roomId', async (req, res) => {
 
 router.delete('/:id', async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid notification ID' });
+    }
     await Notification.deleteOne({ _id: req.params.id, user: req.user.id });
     res.json({ ok: true });
   } catch (err) {
@@ -90,11 +97,14 @@ router.put('/settings', async (req, res) => {
     if (typeof directNotifications === 'boolean') updateObj['notificationSettings.directNotifications'] = directNotifications;
     if (typeof backgroundSync === 'boolean') updateObj['notificationSettings.backgroundSync'] = backgroundSync;
 
-    const user = await User.findByIdAndUpdate(
-      req.user.id,
-      { $set: updateObj },
-      { new: true },
-    );
+    const user =
+      Object.keys(updateObj).length > 0
+        ? await User.findByIdAndUpdate(
+            req.user.id,
+            { $set: updateObj },
+            { new: true },
+          )
+        : await User.findById(req.user.id);
 
     res.json({ ok: true, user: user?.toClient() });
   } catch (err) {

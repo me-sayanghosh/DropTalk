@@ -157,6 +157,30 @@ describe('Upload API (/api/upload)', () => {
     expect(res.body.error).toMatch(/Invalid file type/);
   });
 
+  test('POST /api/upload rejects SVG and MIME-mismatched HTML extensions', async () => {
+    const token = makeToken(alice);
+
+    const svgRes = await sendMultipart('/api/upload', token, [
+      {
+        name: 'file',
+        filename: 'xss.svg',
+        contentType: 'image/svg+xml',
+        data: '<svg onload="alert(1)"/>',
+      },
+    ]);
+    expect(svgRes.status).toBe(400);
+
+    const htmlRes = await sendMultipart('/api/upload', token, [
+      {
+        name: 'file',
+        filename: 'evil.html',
+        contentType: 'image/png',
+        data: '<script>alert(1)</script>',
+      },
+    ]);
+    expect(htmlRes.status).toBe(400);
+  });
+
   test('POST /api/upload returns 400 when no file is uploaded', async () => {
     const token = makeToken(alice);
 

@@ -23,29 +23,49 @@ try {
   console.warn(`[upload] Could not create uploads directory at ${uploadsDir}:`, getErrorMessage(err));
 }
 
+const MIME_TO_EXTENSIONS: Record<string, string[]> = {
+  'image/jpeg': ['.jpg', '.jpeg'],
+  'image/png': ['.png'],
+  'image/gif': ['.gif'],
+  'image/webp': ['.webp'],
+  'application/pdf': ['.pdf'],
+  'text/plain': ['.txt'],
+  'audio/mpeg': ['.mp3'],
+  'audio/wav': ['.wav'],
+  'audio/ogg': ['.ogg'],
+  'audio/webm': ['.webm', '.weba'],
+  'audio/mp4': ['.m4a', '.mp4'],
+  'audio/x-m4a': ['.m4a'],
+  'audio/aac': ['.aac'],
+  'video/mp4': ['.mp4'],
+  'video/webm': ['.webm'],
+  'video/quicktime': ['.mov'],
+};
+
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
     cb(null, uploadsDir);
   },
   filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname);
-    cb(null, `${uuidv4()}${ext}`);
+    const allowedExts = MIME_TO_EXTENSIONS[file.mimetype] || [];
+    const ext = path.extname(file.originalname).toLowerCase();
+    const safeExt = allowedExts.includes(ext) ? ext : allowedExts[0] || '';
+    cb(null, `${uuidv4()}${safeExt}`);
   },
 });
 
-const allowedMimeTypes = [
-  'image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml',
-  'application/pdf', 'text/plain',
-  'audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/webm', 'audio/mp4', 'audio/x-m4a', 'audio/aac',
-  'video/mp4', 'video/webm', 'video/quicktime',
-];
-
 const fileFilter: multer.Options['fileFilter'] = (_req, file, cb) => {
-  if (allowedMimeTypes.includes(file.mimetype)) {
-    cb(null, true);
-  } else {
+  const allowedExts = MIME_TO_EXTENSIONS[file.mimetype];
+  if (!allowedExts) {
     cb(new Error(`Invalid file type: ${file.mimetype}`));
+    return;
   }
+  const ext = path.extname(file.originalname).toLowerCase();
+  if (ext && !allowedExts.includes(ext)) {
+    cb(new Error(`Invalid file extension for type ${file.mimetype}: ${ext}`));
+    return;
+  }
+  cb(null, true);
 };
 
 const upload = multer({
@@ -60,7 +80,7 @@ function getFileType(mimeType: string, filename: string) {
   if (mimeType.startsWith('audio/')) return 'audio';
 
   const ext = path.extname(filename).toLowerCase();
-  if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'].includes(ext)) return 'image';
+  if (['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext)) return 'image';
   if (['.mp4', '.webm', '.mov', '.avi', '.mkv'].includes(ext)) return 'video';
   if (['.mp3', '.wav', '.ogg', '.m4a', '.aac'].includes(ext)) return 'audio';
 

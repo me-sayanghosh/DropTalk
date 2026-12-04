@@ -50,7 +50,16 @@ export function createApp({ disableCSP = false } = {}) {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
   app.use('/uploads', express.static(
-    process.env.VERCEL ? '/tmp/uploads' : path.join(process.cwd(), 'uploads')
+    process.env.VERCEL ? '/tmp/uploads' : path.join(process.cwd(), 'uploads'),
+    {
+      setHeaders: (res, filePath) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', 'sandbox');
+        if (!/\.(png|jpe?g|gif|webp|mp4|webm|mov|mp3|wav|ogg|m4a|aac)$/i.test(filePath)) {
+          res.setHeader('Content-Disposition', 'attachment');
+        }
+      },
+    },
   ));
   app.use(express.static(path.join(process.cwd(), 'public')));
 

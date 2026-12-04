@@ -12,25 +12,36 @@ interface BlockedListUser {
   privacySettings?: { blockedUsers?: { toString(): string }[] };
 }
 
+function isSafeStatusMediaUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (/^\/uploads\/[a-zA-Z0-9._-]+$/.test(trimmed)) return true;
+  if (/^https?:\/\/[^\s"'<>]+$/i.test(trimmed)) return true;
+  if (/^data:(image\/(png|jpe?g|gif|webp)|video\/(mp4|webm));base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
 statusRouter.post('/create', requireAuth, async (req: Request, res: Response) => {
   try {
     const currentUserId = req.user.id;
     const { mediaUrl, mediaType = 'image', caption = '' } = req.body || {};
-    if (!mediaUrl || typeof mediaUrl !== 'string') {
-      return res.status(400).json({ error: 'mediaUrl is required' });
+    if (!mediaUrl || typeof mediaUrl !== 'string' || !isSafeStatusMediaUrl(mediaUrl)) {
+      return res.status(400).json({ error: 'Valid mediaUrl is required' });
     }
     const normalizedMediaType = mediaType === 'video' ? 'video' : 'image';
 
     const newStatus = await Status.create({
       user: currentUserId,
-      mediaUrl,
+      mediaUrl: mediaUrl.trim(),
       mediaType: normalizedMediaType,
       caption: String(caption).slice(0, 500),
       expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
 
     const populated = await Status.findById(newStatus._id).populate('user', 'username name profileImage');
-    const clientPayload = populated ? populated.toClient() : newStatus.toClient();
+    const clientPayload = populated ? populated.toClient(currentUserId) : newStatus.toClient(currentUserId);
+    const publicPayload = populated ? populated.toClient() : newStatus.toClient();
 
     try {
       const io = getIO();
@@ -45,13 +56,13 @@ statusRouter.post('/create', requireAuth, async (req: Request, res: Response) =>
         ]);
 
         if (blockedIds.size === 0) {
-          io.emit('status:new', clientPayload);
+          io.emit('status:new', publicPayload);
         } else {
           const sockets = await io.fetchSockets();
           for (const s of sockets) {
             const uid = s.user?.id;
-            if (!uid || !blockedIds.has(uid)) {
-              s.emit('status:new', clientPayload);
+            if (uid && !blockedIds.has(uid)) {
+              s.emit('status:new', publicPayload);
             }
           }
         }
@@ -91,7 +102,7 @@ statusRouter.get('/feed', requireAuth, async (req: Request, res: Response) => {
     });
 
     return res.json({
-      statuses: filtered.map((s) => s.toClient()),
+      statuses: filtered.map((s) => s.toClient(currentUserId)),
     });
   } catch (err) {
     return res.status(500).json({ error: getErrorMessage(err, 'Failed to fetch status feed') });
@@ -101,8 +112,12 @@ statusRouter.get('/feed', requireAuth, async (req: Request, res: Response) => {
 statusRouter.post('/:id/view', requireAuth, async (req: Request, res: Response) => {
   try {
     const currentUserId = req.user.id;
-    const status = await Status.findById(req.params.id);
-    if (!status) {
+    const statusId = String(req.params.id);
+    if (!mongoose.Types.ObjectId.isValid(statusId)) {
+      return res.status(400).json({ error: 'Invalid status ID' });
+    }
+    const status = await Status.findById(statusId);
+    if (!status || (status.expiresAt && status.expiresAt <= new Date())) {
       return res.status(404).json({ error: 'Status not found' });
     }
 
@@ -132,7 +147,7 @@ statusRouter.post('/:id/view', requireAuth, async (req: Request, res: Response) 
       return (viewerRef?._id?.toString() || viewerRef?.toString()) === currentUserId;
     });
 
-    if (!alreadyViewed) {
+    if (statusAuthorId !== currentUserId && !alreadyViewed) {
       status.viewers.push({
         user: new mongoose.Types.ObjectId(currentUserId),
         viewedAt: new Date(),
@@ -149,7 +164,11 @@ statusRouter.post('/:id/view', requireAuth, async (req: Request, res: Response) 
 statusRouter.delete('/:id', requireAuth, async (req: Request, res: Response) => {
   try {
     const currentUserId = req.user.id;
-    const status = await Status.findById(req.params.id);
+    const statusId = String(req.params.id);
+    if (!mongoose.Types.ObjectId.isValid(statusId)) {
+      return res.status(400).json({ error: 'Invalid status ID' });
+    }
+    const status = await Status.findById(statusId);
     if (!status) {
       return res.status(404).json({ error: 'Status not found' });
     }

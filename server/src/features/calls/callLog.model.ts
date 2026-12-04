@@ -24,11 +24,19 @@ callLogSchema.methods.toClient = function (currentUserId: string) {
 
   let partnerData = null;
   if (partnerUser && typeof partnerUser === 'object') {
+    const priv = partnerUser.privacySettings;
+    const isBlocked = (priv?.blockedUsers || []).some(
+      (id: { toString(): string }) => id.toString() === currentUserId,
+    );
+    const hideAvatar =
+      isBlocked ||
+      priv?.showProfilePicture === false ||
+      priv?.profilePicture === 'nobody';
     partnerData = {
       id: partnerUser._id ? partnerUser._id.toString() : partnerUser.toString(),
       username: partnerUser.username || 'User',
       name: partnerUser.name || '',
-      profileImage: partnerUser.profileImage || '',
+      profileImage: hideAvatar ? '' : partnerUser.profileImage || '',
     };
   } else if (this.room) {
     const roomObj = typeof this.room === 'object' ? this.room : {};

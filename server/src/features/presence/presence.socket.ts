@@ -9,12 +9,15 @@ import {
   removeTyping,
   type PresenceRecord,
 } from './presence.service';
-import { setLastRead } from '../messages/readReceipts.service';
+import { getLastRead, setLastRead } from '../messages/readReceipts.service';
+import { cacheService } from '../../shared/cache/cache.service';
 
 interface LeanPrivacyUser {
   username?: string;
   privacySettings?: {
     showOnlineStatus?: boolean;
+    showProfilePicture?: boolean;
+    profilePicture?: string;
     online?: string;
     lastSeen?: string;
     readReceipts?: boolean;
@@ -62,13 +65,19 @@ export function registerPresenceHandlers(
       if (await isDMBlockedForTyping(roomId, socket.user.id)) return;
 
       await setTyping(roomId, socket.user.id, 3000);
+      const typingUser = await User.findById(socket.user.id)
+        .select('privacySettings.showProfilePicture privacySettings.profilePicture')
+        .lean<LeanPrivacyUser | null>();
+      const hideProfileImage =
+        typingUser?.privacySettings?.showProfilePicture === false ||
+        typingUser?.privacySettings?.profilePicture === 'nobody';
       socket.to(roomId).emit('user:typing', {
         roomId,
         user: {
           id: socket.user.id,
           username: socket.user.username,
           name: socket.user.name || socket.user.username,
-          profileImage: socket.user.profileImage || '',
+          profileImage: hideProfileImage ? '' : socket.user.profileImage || '',
         },
       });
     } catch (err) {
@@ -106,34 +115,39 @@ export function registerPresenceHandlers(
       const readReceiptsEnabled = user?.privacySettings?.readReceipts !== false;
       if (!readReceiptsEnabled && room?.isDM) return;
 
-      if (room?.isDM) {
-        const partner = (room.members || []).find((m) => m.user.toString() !== socket.user.id);
-        if (partner) {
-          const partnerUser = await User.findById(partner.user)
-            .select('privacySettings')
-            .lean<LeanPrivacyUser | null>();
-          const blocked = (partnerUser?.privacySettings?.blockedUsers || []).some(
-            (id) => id.toString() === socket.user.id,
-          );
-          if (blocked) return;
-        }
+      if (!/^[a-f\d]{24}$/i.test(String(roomId || ''))) return;
+      if (lastReadMessageId && !/^[a-f\d]{24}$/i.test(String(lastReadMessageId))) return;
+
+      if (await isDMBlockedForTyping(roomId, socket.user.id)) return;
+
+      if (lastReadMessageId) {
+        const msgInRoom = await Message.exists({ _id: lastReadMessageId, room: roomId });
+        if (!msgInRoom) return;
       }
 
-      await setLastRead(roomId, socket.user.id, lastReadMessageId);
+      const prevRead = await getLastRead(roomId, socket.user.id);
+      if (lastReadMessageId && (!prevRead?.messageId || String(lastReadMessageId) >= String(prevRead.messageId))) {
+        await setLastRead(roomId, socket.user.id, lastReadMessageId);
+      } else if (!prevRead?.messageId && !lastReadMessageId) {
+        await setLastRead(roomId, socket.user.id, lastReadMessageId);
+      }
 
       if (lastReadMessageId) {
         try {
+          const readTimestamp = new Date();
           await Message.updateMany(
             {
               room: roomId,
               _id: { $lte: lastReadMessageId },
               sender: { $ne: socket.user.id },
+              'readBy.user': { $ne: socket.user.id },
             },
             {
-              $set: { deliveryStatus: 'read', readAt: new Date() },
-              $addToSet: { readBy: { user: socket.user.id, readAt: new Date() } },
+              $set: { deliveryStatus: 'read', readAt: readTimestamp },
+              $push: { readBy: { user: socket.user.id, readAt: readTimestamp } },
             },
           );
+          await cacheService.delete(`msgs:${roomId}:*`);
         } catch (dbErr) {
           console.error('[presence] error updating read deliveryStatus:', getErrorMessage(dbErr));
         }
