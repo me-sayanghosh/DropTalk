@@ -3,6 +3,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Image as ImageIcon, FileText, MapPin } from 'lucide-react';
 import useAudioRecorder from '../hooks/useAudioRecorder';
+import { useToast } from '../../../shared/context/ToastContext';
 
 interface WhatsAppComposerProps {
   onSendMessage: (text: string, attachments?: any[], location?: any, isVoiceNote?: boolean, voiceMeta?: any) => void;
@@ -23,6 +24,7 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
   disabledNotice,
   onUploadFile,
 }) => {
+  const { showToast } = useToast();
   const [text, setText] = useState('');
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -119,7 +121,7 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
   const handleShareLocation = () => {
     setShowAttachMenu(false);
     if (!navigator.geolocation) {
-      alert('Geolocation is not supported by your browser');
+      showToast('Geolocation is not supported by your browser', 'error');
       return;
     }
 
@@ -134,7 +136,7 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
         onSendMessage('', [], locationPayload);
       },
       (err) => {
-        alert(`Location access failed: ${err.message}`);
+        showToast(`Location access failed: ${err.message}`, 'error');
       }
     );
   };

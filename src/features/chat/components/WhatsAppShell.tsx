@@ -28,6 +28,7 @@ import WhatsAppStatusModal from './WhatsAppStatusModal';
 import { formatDateSeparator } from '../../../shared/utils/dateUtils';
 import { api } from '../../../shared/utils/api';
 import { getSocket } from '../../../shared/utils';
+import { useToast } from '../../../shared/context/ToastContext';
 
 interface WhatsAppShellProps {
   currentUser: User;
@@ -84,6 +85,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
 }) => {
   const router = useRouter();
   const pathname = usePathname();
+  const { showToast } = useToast();
 
   // Mobile navigation state
   const [mobileView, setMobileView] = useState<'sidebar' | 'chat'>('sidebar');
@@ -683,7 +685,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                   await api.post('/auth/block-user', { targetUserId: targetId });
                   onBlockUser?.(targetId);
                 } catch (err: any) {
-                  alert(err.response?.data?.error || 'Failed to block user');
+                  showToast(err.response?.data?.error || 'Failed to block user', 'error');
                 }
               }}
               onUnblockUser={async (targetId) => {
@@ -691,7 +693,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                   await api.post('/auth/unblock-user', { targetUserId: targetId });
                   onUnblockUser?.(targetId);
                 } catch (err: any) {
-                  alert(err.response?.data?.error || 'Failed to unblock user');
+                  showToast(err.response?.data?.error || 'Failed to unblock user', 'error');
                 }
               }}
               onLeaveRoom={() => {
@@ -806,7 +808,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                       }
                     })
                     .catch((err) => {
-                      alert(err.response?.data?.error || 'Failed to start direct message');
+                      showToast(err.response?.data?.error || 'Failed to start direct message', 'error');
                     });
                 }
               }}

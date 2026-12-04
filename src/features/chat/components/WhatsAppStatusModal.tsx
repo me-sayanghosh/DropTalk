@@ -4,6 +4,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { CircleDashed, Eye, Trash2 } from 'lucide-react';
 import { StatusStory, User } from '../../../types';
 import { api } from '../../../shared/utils/api';
+import { useToast } from '../../../shared/context/ToastContext';
 
 interface WhatsAppStatusModalProps {
   currentUser: User;
@@ -22,6 +23,7 @@ export const WhatsAppStatusModal: React.FC<WhatsAppStatusModalProps> = ({
   onRefreshFeed,
   onUploadFile,
 }) => {
+  const { showToast } = useToast();
   const [caption, setCaption] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -90,7 +92,7 @@ export const WhatsAppStatusModal: React.FC<WhatsAppStatusModalProps> = ({
       await api.delete(`/status/${statusId}`);
       await onRefreshFeed();
     } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to delete status');
+      showToast(err.response?.data?.error || 'Failed to delete status', 'error');
     }
   };
 
