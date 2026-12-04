@@ -405,6 +405,42 @@ describe('Group WebRTC signaling (20-member room)', () => {
     expect(caller.eventsOf('webrtc:call-accepted').length).toBe(1);
     expect(calleeTab2.eventsOf('webrtc:call-handled').length).toBe(1);
   });
+
+  test('blocks non-members from accepting private room calls or relaying signaling', async () => {
+    const privateRoom = await Room.create({
+      name: 'secret-war-room',
+      createdBy: users[0]._id,
+      type: 'private',
+      members: [
+        { user: users[0]._id, role: 'owner', joinedAt: new Date(), muted: false },
+        { user: users[1]._id, role: 'member', joinedAt: new Date(), muted: false },
+      ],
+    });
+    const roomId = privateRoom._id.toString();
+
+    const io = createTestIO();
+    const s0 = io.connectSocket(users[0]);
+    const outsider = io.connectSocket(users[9]);
+
+    const { callId } = await s0.trigger('webrtc:call-initiate', { targetUserId: null, roomId, isVideo: true });
+
+    const outsiderAccept = await outsider.trigger('webrtc:call-accept', {
+      toUserId: users[0]._id.toString(),
+      roomId,
+      callId,
+    });
+    expect(outsiderAccept.ok).toBe(false);
+
+    const outsiderOffer = await outsider.trigger('webrtc:offer', {
+      toUserId: users[0]._id.toString(),
+      toSocketId: s0.id,
+      roomId,
+      callId,
+      offer: { type: 'offer', sdp: 'fake' },
+    });
+    expect(outsiderOffer.ok).toBe(false);
+    expect(s0.eventsOf('webrtc:offer').length).toBe(0);
+  });
 });
 
 describe('Calls REST API extensions (ICE/TURN & group call history)', () => {

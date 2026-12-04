@@ -79,6 +79,9 @@ function serializeRoomCall(session: ActiveRoomCallSession) {
 }
 
 async function checkDirectBlockStatus(currentUserId: string, targetUserId: string): Promise<string | null> {
+  if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+    return 'Invalid target user';
+  }
   const [targetUser, currentUser] = await Promise.all([
     User.findById(targetUserId).select('privacySettings.blockedUsers').lean(),
     User.findById(currentUserId).select('privacySettings.blockedUsers').lean(),
@@ -94,6 +97,19 @@ async function checkDirectBlockStatus(currentUserId: string, targetUserId: strin
   );
   if (selfBlocked) return 'You have blocked this user';
 
+  return null;
+}
+
+async function verifyRoomCallAccess(roomId: string, userId: string): Promise<string | null> {
+  if (!mongoose.Types.ObjectId.isValid(roomId)) return null;
+  const room = await Room.findById(roomId).lean();
+  if (!room) return 'Room not found';
+  const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === userId);
+  if (isBanned) return 'You are banned from this room';
+  const isMember = (room.members || []).some((m) => m.user.toString() === userId);
+  if ((room.type === 'private' || room.isDM) && !isMember) {
+    return 'Not a member of this room';
+  }
   return null;
 }
 
@@ -231,7 +247,7 @@ function joinParticipantToSession(
   broadcastRoomCallUpdate(io, session);
 }
 
-function relaySignalingMessage(
+async function relaySignalingMessage(
   socket: Socket,
   io: Server,
   eventName: 'webrtc:offer' | 'webrtc:answer' | 'webrtc:ice-candidate',
@@ -240,6 +256,10 @@ function relaySignalingMessage(
   ack?: AckFn
 ) {
   try {
+    if (!socket.user) {
+      ack?.({ ok: false, error: 'Unauthorized' });
+      return;
+    }
     if (!data || typeof data !== 'object') {
       ack?.({ ok: false, error: 'Invalid payload' });
       return;
@@ -255,21 +275,55 @@ function relaySignalingMessage(
       return;
     }
 
+    let verifiedSocketId: string | undefined;
+    if (roomId && activeRoomCalls.has(roomId)) {
+      const session = activeRoomCalls.get(roomId)!;
+      if (!session.participants.has(socket.user.id)) {
+        ack?.({ ok: false, error: 'Not an active call participant' });
+        return;
+      }
+      if (toUserId) {
+        const targetPeer = session.participants.get(toUserId);
+        if (!targetPeer) {
+          ack?.({ ok: false, error: 'Target peer is not in the call' });
+          return;
+        }
+        if (toSocketId && targetPeer.socketId === toSocketId) {
+          verifiedSocketId = toSocketId;
+        }
+      }
+    } else {
+      if (roomId) {
+        const accessErr = await verifyRoomCallAccess(roomId, socket.user.id);
+        if (accessErr) {
+          ack?.({ ok: false, error: accessErr });
+          return;
+        }
+      }
+      if (toUserId) {
+        const blockError = await checkDirectBlockStatus(socket.user.id, toUserId);
+        if (blockError) {
+          ack?.({ ok: false, error: blockError });
+          return;
+        }
+      }
+    }
+
     const payload: Record<string, unknown> = {
       callId: callId || null,
-      fromUserId: socket.user?.id,
+      fromUserId: socket.user.id,
       fromSocketId: socket.id,
       [fieldKey]: signalObj,
       roomId: roomId || null,
     };
 
     if (eventName === 'webrtc:offer') {
-      payload.fromUsername = socket.user?.name || socket.user?.username;
-      payload.profileImage = socket.user?.profileImage || '';
+      payload.fromUsername = socket.user.name || socket.user.username;
+      payload.profileImage = socket.user.profileImage || '';
     }
 
-    if (toSocketId) {
-      io.to(toSocketId).emit(eventName, payload);
+    if (verifiedSocketId) {
+      io.to(verifiedSocketId).emit(eventName, payload);
     } else if (toUserId) {
       io.to(`user:${toUserId}`).emit(eventName, payload);
     } else if (roomId) {
@@ -491,8 +545,10 @@ export function registerWebRTCHandlers(socket: Socket, io: Server) {
       try {
         if (!socket.user) throw new Error('Unauthorized');
         if (roomId && activeRoomCalls.has(roomId)) {
+          const accessErr = await verifyRoomCallAccess(roomId, socket.user.id);
+          if (accessErr) return ack?.({ ok: false, error: accessErr });
           const session = activeRoomCalls.get(roomId)!;
-          if (callId && session.callId !== callId) {
+          if (session.participants.size === 0 || (callId && session.callId !== callId)) {
             throw new Error('Call has already ended');
           }
           joinParticipantToSession(socket, io, session, isMuted, isVideoOff);
@@ -501,11 +557,15 @@ export function registerWebRTCHandlers(socket: Socket, io: Server) {
         }
 
         let effectiveToUserId = toUserId;
-        if (!effectiveToUserId && roomId && mongoose.Types.ObjectId.isValid(roomId)) {
-          const room = await Room.findById(roomId).lean();
-          if (room?.isDM) {
-            const partner = (room.members || []).find((m) => m.user.toString() !== socket.user!.id);
-            if (partner) effectiveToUserId = partner.user.toString();
+        if (roomId && mongoose.Types.ObjectId.isValid(roomId)) {
+          const accessErr = await verifyRoomCallAccess(roomId, socket.user.id);
+          if (accessErr) return ack?.({ ok: false, error: accessErr });
+          if (!effectiveToUserId) {
+            const room = await Room.findById(roomId).lean();
+            if (room?.isDM) {
+              const partner = (room.members || []).find((m) => m.user.toString() !== socket.user!.id);
+              if (partner) effectiveToUserId = partner.user.toString();
+            }
           }
         }
 
@@ -544,9 +604,18 @@ export function registerWebRTCHandlers(socket: Socket, io: Server) {
 
   socket.on(
     'webrtc:call-reject',
-    ({ toUserId, roomId, callId, isGroup }: { toUserId?: string; roomId?: string; callId?: string; isGroup?: boolean } = {}, ack?: AckFn) => {
+    async ({ toUserId, roomId, callId, isGroup }: { toUserId?: string; roomId?: string; callId?: string; isGroup?: boolean } = {}, ack?: AckFn) => {
       try {
         if (!socket.user) throw new Error('Unauthorized');
+        if (roomId) {
+          const accessErr = await verifyRoomCallAccess(roomId, socket.user.id);
+          if (accessErr) return ack?.({ ok: false, error: accessErr });
+        }
+        if (toUserId) {
+          const blockError = await checkDirectBlockStatus(socket.user.id, toUserId);
+          if (blockError) return ack?.({ ok: false, error: blockError });
+        }
+
         socket.to(`user:${socket.user.id}`).emit('webrtc:call-handled', {
           callId: callId || null,
           roomId: roomId || null,
@@ -555,7 +624,7 @@ export function registerWebRTCHandlers(socket: Socket, io: Server) {
 
         const session = roomId ? activeRoomCalls.get(roomId) : null;
         if (isGroup || session) {
-          if (session) {
+          if (session && (session.notifiedUsers.has(socket.user.id) || session.participants.has(socket.user.id))) {
             io.to(`user:${session.initiatorId}`).emit('webrtc:participant-declined', {
               callId: session.callId,
               roomId,
@@ -612,10 +681,9 @@ export function registerWebRTCHandlers(socket: Socket, io: Server) {
       if (roomId && activeRoomCalls.has(roomId)) {
         const session = activeRoomCalls.get(roomId)!;
         const self = session.participants.get(socket.user.id);
-        if (self) {
-          self.isMuted = !!isMuted;
-          self.isVideoOff = !!isVideoOff;
-        }
+        if (!self) return;
+        self.isMuted = !!isMuted;
+        self.isVideoOff = !!isVideoOff;
         for (const peer of session.participants.values()) {
           if (peer.userId !== socket.user.id) {
             io.to(peer.socketId).emit('webrtc:media-state', payload);
@@ -624,7 +692,7 @@ export function registerWebRTCHandlers(socket: Socket, io: Server) {
         return;
       }
 
-      if (toUserId) {
+      if (toUserId && mongoose.Types.ObjectId.isValid(toUserId)) {
         io.to(`user:${toUserId}`).emit('webrtc:media-state', payload);
       }
     }
@@ -632,7 +700,7 @@ export function registerWebRTCHandlers(socket: Socket, io: Server) {
 
   socket.on(
     'webrtc:call-end',
-    (data: { toUserId?: string; roomId?: string; callId?: string } | undefined, ack?: AckFn) => {
+    async (data: { toUserId?: string; roomId?: string; callId?: string } | undefined, ack?: AckFn) => {
       try {
         if (!data || !socket.user) {
           ack?.({ ok: false, error: 'No data provided' });
@@ -646,12 +714,17 @@ export function registerWebRTCHandlers(socket: Socket, io: Server) {
           return;
         }
 
+        if (roomId) {
+          const accessErr = await verifyRoomCallAccess(roomId, socket.user.id);
+          if (accessErr) return ack?.({ ok: false, error: accessErr });
+        }
+
         const payload = {
           callId: callId || null,
           endedBy: socket.user.id,
           roomId: roomId || null,
         };
-        if (toUserId) {
+        if (toUserId && mongoose.Types.ObjectId.isValid(toUserId)) {
           io.to(`user:${toUserId}`).emit('webrtc:call-ended', payload);
         } else if (roomId) {
           socket.to(roomId).emit('webrtc:call-ended', payload);

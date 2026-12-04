@@ -260,7 +260,6 @@ export function updateSocketToken(newToken: string): void {
 }
 
 export function getSocket(): Socket | null {
-  notifySocketChange();
   return socket;
 }
 

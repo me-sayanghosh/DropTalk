@@ -227,6 +227,7 @@ export function useWebRTC(
     isVideo?: boolean;
   } | null>(null);
   const peersRef = useRef<Map<string, PeerEntry>>(new Map());
+  const peerCreationPromisesRef = useRef<Map<string, Promise<PeerEntry | null>>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const iceConfigCacheRef = useRef<{ config: RTCConfiguration | null; fetchedAt: number }>({
     config: null,
@@ -345,6 +346,10 @@ export function useWebRTC(
         audio: audioConstraints,
         video: videoConstraints,
       });
+      if (!peerTargetRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return null;
+      }
       localStreamRef.current = stream;
       setLocalStream(stream);
       setIsVideoOff(!video || stream.getVideoTracks().length === 0);
@@ -352,12 +357,16 @@ export function useWebRTC(
       return stream;
     } catch (err) {
       console.warn('[useWebRTC] Media access warning:', err instanceof Error ? err.message : err);
-      if (video) {
+      if (video && peerTargetRef.current) {
         try {
           const audioOnlyStream = await navigator.mediaDevices.getUserMedia({
             audio: audioConstraints,
             video: false,
           });
+          if (!peerTargetRef.current) {
+            audioOnlyStream.getTracks().forEach((t) => t.stop());
+            return null;
+          }
           localStreamRef.current = audioOnlyStream;
           setLocalStream(audioOnlyStream);
           setIsVideoOff(true);
@@ -417,7 +426,7 @@ export function useWebRTC(
       isMuted?: boolean;
       isVideoOff?: boolean;
     } = {}
-  ): Promise<PeerEntry> => {
+  ): Promise<PeerEntry | null> => {
     const existing = peersRef.current.get(peerUserId);
     if (existing) {
       if (meta.socketId && !existing.socketId) existing.socketId = meta.socketId;
@@ -426,103 +435,131 @@ export function useWebRTC(
       return existing;
     }
 
-    const iceConfig = await fetchIceConfig();
-    const pc = new RTCPeerConnection(iceConfig);
-    const stream = new MediaStream();
-
-    const memberMeta = membersMapRef.current?.[peerUserId];
-    const resolvedUsername =
-      meta.username ||
-      (typeof memberMeta === 'string' ? memberMeta : memberMeta?.name || memberMeta?.username) ||
-      'Peer';
-    const resolvedImage =
-      meta.profileImage ||
-      (typeof memberMeta === 'object' ? memberMeta?.profileImage || memberMeta?.avatar : '') ||
-      '';
-
-    const entry: PeerEntry = {
-      userId: peerUserId,
-      username: resolvedUsername,
-      profileImage: resolvedImage,
-      socketId: meta.socketId || null,
-      pc,
-      stream,
-      iceQueue: [],
-      makingOffer: false,
-      ignoreOffer: false,
-      isMuted: !!meta.isMuted,
-      isVideoOff: !!meta.isVideoOff,
-      connectionState: 'connecting',
-    };
-
-    peersRef.current.set(peerUserId, entry);
-
-    const local = localStreamRef.current;
-    const wantVideo = callerInfoRef.current?.isVideo ?? true;
-    if (local) {
-      local.getTracks().forEach((track) => {
-        pc.addTrack(track, local);
-      });
-    }
-    if (!local || local.getAudioTracks().length === 0) {
-      try {
-        pc.addTransceiver('audio', { direction: 'recvonly' });
-      } catch {
-        // ignore
+    const inFlight = peerCreationPromisesRef.current.get(peerUserId);
+    if (inFlight) {
+      const resolved = await inFlight;
+      if (resolved) {
+        if (meta.socketId && !resolved.socketId) resolved.socketId = meta.socketId;
+        if (meta.username && resolved.username === 'Peer') resolved.username = meta.username;
+        if (meta.profileImage && !resolved.profileImage) resolved.profileImage = meta.profileImage;
       }
+      return resolved;
     }
-    if (wantVideo && (!local || local.getVideoTracks().length === 0)) {
-      try {
-        pc.addTransceiver('video', { direction: 'recvonly' });
-      } catch {
-        // ignore
+
+    const createPromise = (async (): Promise<PeerEntry | null> => {
+      const iceConfig = await fetchIceConfig();
+      if (!peerTargetRef.current) {
+        return null;
       }
-    }
+      const existingAfterAwait = peersRef.current.get(peerUserId);
+      if (existingAfterAwait) {
+        return existingAfterAwait;
+      }
 
-    pc.onicecandidate = (event) => {
-      if (!event.candidate) return;
-      const socket = getSocket();
-      socket?.emit('webrtc:ice-candidate', {
-        toUserId: peerUserId,
-        toSocketId: entry.socketId || undefined,
-        roomId: meta.roomId || peerTargetRef.current?.roomId,
-        callId: meta.callId || peerTargetRef.current?.callId,
-        candidate: event.candidate,
-      });
-    };
+      const pc = new RTCPeerConnection(iceConfig);
+      const stream = new MediaStream();
 
-    pc.ontrack = (event) => {
-      if (event.streams && event.streams[0]) {
-        event.streams[0].getTracks().forEach((t) => {
-          if (!entry.stream.getTracks().some((existingTrack) => existingTrack.id === t.id)) {
-            entry.stream.addTrack(t);
-          }
+      const memberMeta = membersMapRef.current?.[peerUserId];
+      const resolvedUsername =
+        meta.username ||
+        (typeof memberMeta === 'string' ? memberMeta : memberMeta?.name || memberMeta?.username) ||
+        'Peer';
+      const resolvedImage =
+        meta.profileImage ||
+        (typeof memberMeta === 'object' ? memberMeta?.profileImage || memberMeta?.avatar : '') ||
+        '';
+
+      const entry: PeerEntry = {
+        userId: peerUserId,
+        username: resolvedUsername,
+        profileImage: resolvedImage,
+        socketId: meta.socketId || null,
+        pc,
+        stream,
+        iceQueue: [],
+        makingOffer: false,
+        ignoreOffer: false,
+        isMuted: !!meta.isMuted,
+        isVideoOff: !!meta.isVideoOff,
+        connectionState: 'connecting',
+      };
+
+      peersRef.current.set(peerUserId, entry);
+
+      const local = localStreamRef.current;
+      const wantVideo = callerInfoRef.current?.isVideo ?? true;
+      if (local) {
+        local.getTracks().forEach((track) => {
+          pc.addTrack(track, local);
         });
-      } else if (event.track) {
-        if (!entry.stream.getTracks().some((existingTrack) => existingTrack.id === event.track.id)) {
-          entry.stream.addTrack(event.track);
-        }
       }
-      entry.connectionState = 'connected';
-      hadPeerConnectedRef.current = true;
-      syncRemotePeers();
-    };
-
-    pc.onconnectionstatechange = () => {
-      entry.connectionState = pc.connectionState;
-      syncRemotePeers();
-      if (pc.connectionState === 'failed') {
+      if (!local || local.getAudioTracks().length === 0) {
         try {
-          pc.restartIce?.();
+          pc.addTransceiver('audio', { direction: 'recvonly' });
         } catch {
           // ignore
         }
       }
-    };
+      if (wantVideo && (!local || local.getVideoTracks().length === 0)) {
+        try {
+          pc.addTransceiver('video', { direction: 'recvonly' });
+        } catch {
+          // ignore
+        }
+      }
 
-    syncRemotePeers();
-    applyAdaptiveBitrate();
-    return entry;
+      pc.onicecandidate = (event) => {
+        if (!event.candidate) return;
+        const socket = getSocket();
+        socket?.emit('webrtc:ice-candidate', {
+          toUserId: peerUserId,
+          toSocketId: entry.socketId || undefined,
+          roomId: meta.roomId || peerTargetRef.current?.roomId,
+          callId: meta.callId || peerTargetRef.current?.callId,
+          candidate: event.candidate,
+        });
+      };
+
+      pc.ontrack = (event) => {
+        if (event.streams && event.streams[0]) {
+          event.streams[0].getTracks().forEach((t) => {
+            if (!entry.stream.getTracks().some((existingTrack) => existingTrack.id === t.id)) {
+              entry.stream.addTrack(t);
+            }
+          });
+        } else if (event.track) {
+          if (!entry.stream.getTracks().some((existingTrack) => existingTrack.id === event.track.id)) {
+            entry.stream.addTrack(event.track);
+          }
+        }
+        entry.connectionState = 'connected';
+        hadPeerConnectedRef.current = true;
+        syncRemotePeers();
+      };
+
+      pc.onconnectionstatechange = () => {
+        entry.connectionState = pc.connectionState;
+        syncRemotePeers();
+        if (pc.connectionState === 'failed') {
+          try {
+            pc.restartIce?.();
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      syncRemotePeers();
+      applyAdaptiveBitrate();
+      return entry;
+    })();
+
+    peerCreationPromisesRef.current.set(peerUserId, createPromise);
+    try {
+      return await createPromise;
+    } finally {
+      peerCreationPromisesRef.current.delete(peerUserId);
+    }
   }, [fetchIceConfig, syncRemotePeers, applyAdaptiveBitrate]);
 
   const createAndSendOfferToPeer = useCallback(async (
@@ -538,6 +575,7 @@ export function useWebRTC(
     } = {}
   ) => {
     const entry = await ensurePeerConnection(peerUserId, meta);
+    if (!entry) return;
     const socket = getSocket();
     if (!socket) return;
 
@@ -610,6 +648,7 @@ export function useWebRTC(
       }
     }
     peersRef.current.clear();
+    peerCreationPromisesRef.current.clear();
     pendingIceRef.current.clear();
 
     if (localStreamRef.current) {
@@ -667,6 +706,7 @@ export function useWebRTC(
     if (isGroup) {
       connectedAtRef.current = Date.now();
       await getMedia(isVideo, true);
+      if (!peerTargetRef.current) return;
     }
 
     const socket = getSocket();
@@ -732,11 +772,19 @@ export function useWebRTC(
     });
 
     const stream = await getMedia(isVideo, true);
+    if (!peerTargetRef.current) return;
+
+    const socket = getSocket();
+    if (!socket) {
+      setCallError('Not connected to signaling server.');
+      endCall(false);
+      return;
+    }
+
     connectedAtRef.current = Date.now();
     setCallState('connected');
 
-    const socket = getSocket();
-    socket?.emit(
+    socket.emit(
       'webrtc:call-join',
       {
         roomId,
@@ -769,6 +817,15 @@ export function useWebRTC(
     };
 
     const stream = await getMedia(isVideo, !!isGroup);
+    if (!peerTargetRef.current) return;
+
+    const socket = getSocket();
+    if (!socket) {
+      setCallError('Not connected to signaling server.');
+      endCall(false);
+      return;
+    }
+
     if (!isGroup && fromUserId) {
       await ensurePeerConnection(fromUserId, {
         username: info.fromUsername,
@@ -777,13 +834,13 @@ export function useWebRTC(
         roomId,
         callId,
       });
+      if (!peerTargetRef.current) return;
     }
 
     connectedAtRef.current = Date.now();
     setCallState('connected');
 
-    const socket = getSocket();
-    socket?.emit(
+    socket.emit(
       'webrtc:call-accept',
       {
         toUserId: fromUserId,
@@ -862,6 +919,10 @@ export function useWebRTC(
         audio: false,
       });
       const camTrack = camStream.getVideoTracks()[0];
+      if (!peerTargetRef.current) {
+        camStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       if (camTrack && localStreamRef.current) {
         localStreamRef.current.getVideoTracks().forEach((oldTrack) => {
           oldTrack.stop();
@@ -894,12 +955,14 @@ export function useWebRTC(
         const screenTrack = screenStream.getVideoTracks()[0];
         if (!screenTrack) return;
 
+        const peersToRenegotiate: string[] = [];
         for (const entry of peersRef.current.values()) {
           const sender = entry.pc.getSenders().find((s) => s.track?.kind === 'video');
           if (sender) {
             await sender.replaceTrack(screenTrack);
           } else {
             entry.pc.addTrack(screenTrack, screenStream);
+            peersToRenegotiate.push(entry.userId);
           }
         }
 
@@ -911,7 +974,12 @@ export function useWebRTC(
           localStreamRef.current.addTrack(screenTrack);
           setLocalStream(new MediaStream(localStreamRef.current.getTracks()));
         } else {
+          localStreamRef.current = screenStream;
           setLocalStream(screenStream);
+        }
+
+        for (const peerId of peersToRenegotiate) {
+          await createAndSendOfferToPeer(peerId);
         }
 
         screenTrack.onended = () => {
@@ -923,7 +991,7 @@ export function useWebRTC(
         console.error('Screen sharing error:', err);
       }
     }
-  }, [isScreenSharing, restoreCameraTrack]);
+  }, [isScreenSharing, restoreCameraTrack, createAndSendOfferToPeer]);
 
   const clearCallError = useCallback(() => setCallError(''), []);
 
@@ -1057,11 +1125,14 @@ export function useWebRTC(
       callId,
     }: CallAcceptedPayload) => {
       if (callStateRef.current !== 'calling') return;
-      connectedAtRef.current = Date.now();
-      setCallState('connected');
 
       const wantVideo = callerInfoRef.current?.isVideo ?? true;
       await getMedia(wantVideo, false);
+      if (!peerTargetRef.current) return;
+
+      connectedAtRef.current = Date.now();
+      setCallState('connected');
+
       await createAndSendOfferToPeer(acceptedBy, {
         username: acceptedUsername,
         profileImage,
