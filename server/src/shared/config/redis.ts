@@ -15,19 +15,11 @@ let usingFallback = false;
  * server boot and run locally when Redis is not installed.
  */
 class InMemoryRedis {
-  _kv: Map<any, any>;
-  _hash: Map<any, any>;
-  _set: Map<any, any>;
-  _zset: Map<any, any>;
-  _timers: Map<any, any>;
-
-  constructor() {
-    this._kv = new Map();      // key → value (string / number)
-    this._hash = new Map();    // key → Map(field → value)
-    this._set = new Map();     // key → Set(member)
-    this._zset = new Map();    // key → Map(member → score)
-    this._timers = new Map();  // key → timeoutId
-  }
+  _kv = new Map<string, string>();
+  _hash = new Map<string, Map<string, string>>();
+  _set = new Map<string, Set<string>>();
+  _zset = new Map<string, Map<string, number>>();
+  _timers = new Map<string, ReturnType<typeof setTimeout>>();
 
   /* ── helpers ── */
   _expire(key, ms) {

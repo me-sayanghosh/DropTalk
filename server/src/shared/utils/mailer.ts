@@ -1,9 +1,9 @@
-import nodemailer from 'nodemailer';
+import nodemailer, { type Transporter } from 'nodemailer';
 
-let transporter = null;
+let transporter: Transporter | null = null;
 const isDev = process.env.NODE_ENV !== 'production';
 
-async function getTransporter() {
+async function getTransporter(): Promise<Transporter> {
   if (transporter) return transporter;
 
   const host = process.env.SMTP_HOST;
@@ -41,13 +41,14 @@ async function getTransporter() {
       console.log(`[Mailer] No custom SMTP credentials found. Created auto Ethereal test account: ${testAccount.user}`);
     }
     return transporter;
-  } catch (err) {
-    console.error('[Mailer] Failed to create test account:', err.message);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[Mailer] Failed to create test account:', msg);
     throw err;
   }
 }
 
-export async function sendOtpEmail(toEmail, otpCode) {
+export async function sendOtpEmail(toEmail: string, otpCode: string) {
   const mailer = await getTransporter();
 
   const fromAddress = process.env.SMTP_FROM || process.env.EMAIL_FROM || '"DropTalk Auth" <no-reply@droptalk.com>';
@@ -72,7 +73,7 @@ export async function sendOtpEmail(toEmail, otpCode) {
       <body>
         <div class="container">
           <div class="logo">
-            <div class="logo-badge">💬</div>
+            <div class="logo-badge">DT</div>
           </div>
           <h2>Your Verification Code</h2>
           <p>Use the 6-digit code below to complete your sign-in to DropTalk workspace.</p>

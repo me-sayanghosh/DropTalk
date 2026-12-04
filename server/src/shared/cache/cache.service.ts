@@ -1,28 +1,19 @@
-/**
- * High-performance Server-Side In-Memory Cache with TTL & Invalidation
- */
+interface CacheItem<T> {
+  value: T;
+  expiresAt: number;
+}
+
 class CacheService {
-  cache: Map<string, any>;
-  stats: { hits: number; misses: number; keys: number };
+  private cache = new Map<string, CacheItem<unknown>>();
+  private stats = { hits: 0, misses: 0, keys: 0 };
 
-  constructor() {
-    this.cache = new Map();
-    this.stats = { hits: 0, misses: 0, keys: 0 };
-  }
-
-  /**
-   * Set a key in cache with TTL in seconds (default 5 minutes)
-   */
-  set(key, value, ttlSeconds = 300) {
+  set<T>(key: string, value: T, ttlSeconds = 300): void {
     const expiresAt = Date.now() + ttlSeconds * 1000;
     this.cache.set(key, { value, expiresAt });
     this.stats.keys = this.cache.size;
   }
 
-  /**
-   * Get a key from cache, returns null if expired or missing
-   */
-  get(key) {
+  get<T = unknown>(key: string): T | null {
     const item = this.cache.get(key);
     if (!item) {
       this.stats.misses++;
@@ -37,16 +28,13 @@ class CacheService {
     }
 
     this.stats.hits++;
-    return item.value;
+    return item.value as T;
   }
 
-  /**
-   * Delete a key or pattern from cache
-   */
-  delete(keyPattern) {
-    if (typeof keyPattern === 'string' && !keyPattern.includes('*')) {
+  delete(keyPattern: string): void {
+    if (!keyPattern.includes('*')) {
       this.cache.delete(keyPattern);
-    } else if (typeof keyPattern === 'string') {
+    } else {
       const regex = new RegExp('^' + keyPattern.replace(/\*/g, '.*') + '$');
       for (const key of this.cache.keys()) {
         if (regex.test(key)) {
@@ -57,17 +45,11 @@ class CacheService {
     this.stats.keys = this.cache.size;
   }
 
-  /**
-   * Clear all cached items
-   */
-  clear() {
+  clear(): void {
     this.cache.clear();
     this.stats.keys = 0;
   }
 
-  /**
-   * Return current cache status summary
-   */
   getStats() {
     return {
       ...this.stats,
