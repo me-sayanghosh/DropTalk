@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Video, Phone } from 'lucide-react';
 import { formatCardTime, formatDurationLabel } from '../../../shared/utils/dateUtils';
 import { CallLogSkeleton } from '../../../shared/components/ui/SkeletonLoaders';
+import { CallDirectionIcon } from './CallDirectionIcon';
 
 export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStartCall, onClearHistory, onDeleteLog }: any) {
   const [search, setSearch] = useState('');
@@ -17,37 +18,6 @@ export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStart
     if (filter === 'video') return log.type === 'video';
     return true;
   });
-
-  function renderDirectionIcon(direction, status) {
-    if (status === 'missed' || status === 'rejected') {
-      return (
-        <span className="call-dir-icon missed" title="Missed Call">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#EF4444" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <line x1="7" y1="17" x2="17" y2="7" />
-            <polyline points="7 7 7 17 17 17" />
-          </svg>
-        </span>
-      );
-    }
-    if (direction === 'incoming') {
-      return (
-        <span className="call-dir-icon incoming" title="Incoming Call">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#10B981" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <line x1="7" y1="17" x2="17" y2="7" />
-            <polyline points="7 7 7 17 17 17" />
-          </svg>
-        </span>
-      );
-    }
-    return (
-      <span className="call-dir-icon outgoing" title="Outgoing Call">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#3B82F6" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-          <line x1="7" y1="7" x2="17" y2="17" />
-          <polyline points="17 7 17 17 7 17" />
-        </svg>
-      </span>
-    );
-  }
 
   return (
     <div className="call-panel">
@@ -140,7 +110,7 @@ export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStart
 
                   <div className="call-item-footer">
                     <div className="call-status-row">
-                      {renderDirectionIcon(log.direction, log.status)}
+                      <CallDirectionIcon direction={log.direction} status={log.status} />
                       <span className="call-status-text">
                         {isMissed
                           ? 'Missed Call'

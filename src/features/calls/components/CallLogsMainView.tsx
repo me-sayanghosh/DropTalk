@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Video, Phone, PhoneMissed, Trash2, ArrowUpRight, ArrowDownLeft } from 'lucide-react';
 import { formatCardTime, formatClockDuration } from '../../../shared/utils/dateUtils';
 import StartCallModal from './StartCallModal';
+import { CallDirectionIcon } from './CallDirectionIcon';
 
 export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, onClearHistory, onBack, onDeleteLog }: any) {
   const [showModal, setShowModal] = useState(false);
@@ -34,37 +35,6 @@ export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, 
       hour: '2-digit',
       minute: '2-digit',
     });
-  }
-
-  function renderDirectionIcon(direction, status) {
-    if (status === 'missed' || status === 'rejected') {
-      return (
-        <span className="call-dir-icon missed" title="Missed Call">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#EF4444" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <line x1="7" y1="17" x2="17" y2="7" />
-            <polyline points="7 7 7 17 17 17" />
-          </svg>
-        </span>
-      );
-    }
-    if (direction === 'incoming') {
-      return (
-        <span className="call-dir-icon incoming" title="Incoming Call">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#10B981" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <line x1="7" y1="17" x2="17" y2="7" />
-            <polyline points="7 7 7 17 17 17" />
-          </svg>
-        </span>
-      );
-    }
-    return (
-      <span className="call-dir-icon outgoing" title="Outgoing Call">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#3B82F6" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-          <line x1="7" y1="7" x2="17" y2="17" />
-          <polyline points="17 7 17 17 7 17" />
-        </svg>
-      </span>
-    );
   }
 
   return (
@@ -317,7 +287,7 @@ export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, 
 
                         <div className="call-item-footer">
                           <div className="call-status-row">
-                            {renderDirectionIcon(log.direction, log.status)}
+                            <CallDirectionIcon direction={log.direction} status={log.status} />
                             <span className="call-status-text">
                               {isMissed
                                 ? 'Missed Call'
