@@ -235,11 +235,15 @@ export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, 
                         </td>
                         <td className="time-cell">{formatFullDate(log.createdAt)}</td>
                         <td style={{ textAlign: 'right' }}>
-                          {log.partner?.id && (
+                          {(log.partner?.id || log.roomId) && (
                             <div className="call-table-actions">
                               <button
                                 className="call-btn-voice"
-                                onClick={() => onStartCall?.(log.partner.id, null, false, log.partner)}
+                                onClick={() =>
+                                  log.roomId && !log.receiverId
+                                    ? onStartCall?.(null, log.roomId, false, log.partner)
+                                    : onStartCall?.(log.partner.id, null, false, log.partner)
+                                }
                                 title={`Voice Call ${partnerName}`}
                                 style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
                               >
@@ -247,7 +251,11 @@ export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, 
                               </button>
                               <button
                                 className="call-btn-video"
-                                onClick={() => onStartCall?.(log.partner.id, null, true, log.partner)}
+                                onClick={() =>
+                                  log.roomId && !log.receiverId
+                                    ? onStartCall?.(null, log.roomId, true, log.partner)
+                                    : onStartCall?.(log.partner.id, null, true, log.partner)
+                                }
                                 title={`Video Call ${partnerName}`}
                                 style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
                               >
@@ -324,13 +332,17 @@ export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, 
                             </span>
                           </div>
 
-                          {log.partner?.id && (
+                          {(log.partner?.id || log.roomId) && (
                             <div className="call-item-actions">
                               <button
                                 className="call-action-btn"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  onStartCall?.(log.partner.id, null, false, log.partner);
+                                  if (log.roomId && !log.receiverId) {
+                                    onStartCall?.(null, log.roomId, false, log.partner);
+                                  } else {
+                                    onStartCall?.(log.partner.id, null, false, log.partner);
+                                  }
                                 }}
                                 title={`Voice call ${partnerName}`}
                               >
@@ -342,7 +354,11 @@ export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, 
                                 className="call-action-btn video-btn"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  onStartCall?.(log.partner.id, null, true, log.partner);
+                                  if (log.roomId && !log.receiverId) {
+                                    onStartCall?.(null, log.roomId, true, log.partner);
+                                  } else {
+                                    onStartCall?.(log.partner.id, null, true, log.partner);
+                                  }
                                 }}
                                 title={`Video call ${partnerName}`}
                               >

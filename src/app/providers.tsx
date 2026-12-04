@@ -4,6 +4,7 @@ import React, { ReactNode, useEffect } from 'react';
 import { GoogleOAuthProvider } from '@react-oauth/google';
 import { MotionConfig } from 'framer-motion';
 import { AuthProvider } from '../shared/context/AuthContext';
+import { CallProvider } from '../shared/context/CallContext';
 import { ToastProvider } from '../shared/context/ToastContext';
 import { NavigationProvider } from '../shared/context/NavigationContext';
 import ToastContainer from '../shared/components/ui/ToastContainer';
@@ -21,10 +22,12 @@ export function Providers({ children }: { children: ReactNode }) {
         <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID || 'dummy-client-id.apps.googleusercontent.com'}>
           <ToastProvider>
             <AuthProvider>
-              <NavigationProvider>
-                <ToastContainer />
-                {children}
-              </NavigationProvider>
+              <CallProvider>
+                <NavigationProvider>
+                  <ToastContainer />
+                  {children}
+                </NavigationProvider>
+              </CallProvider>
             </AuthProvider>
           </ToastProvider>
         </GoogleOAuthProvider>

@@ -9,15 +9,14 @@ import {
   Channels, MemberList, TypingIndicator, PresenceMap, ThreadPanel,
   PendingRequests, MessageList, MessageInput,
   DMPanel, DMChat, CreateChannelModal, UserProfileCard, ForwardModal, MessageSearchModal,
-  PinnedMessagesModal, ChannelSettingsModal, CallOverlay, QuickSwitcherModal, KeyboardShortcutsModal,
+  PinnedMessagesModal, ChannelSettingsModal, QuickSwitcherModal, KeyboardShortcutsModal,
   CallLogsPanel, CallLogsMainView, ChannelMembersPage,
   WhatsAppShell,
 } from '../components';
 import { api } from '../../../shared/utils/api';
 import NotificationDrawer from '../../notifications/NotificationDrawer';
 import { useNotifications } from '../../notifications/useNotifications';
-import { useWebRTC } from '../hooks/useWebRTC';
-import { useCalls } from '../../calls/hooks/useCalls';
+import { useCall } from '../../../shared/context/CallContext';
 import { useTheme } from '../../../shared/hooks/useTheme';
 import { NotificationsPanel } from '../../notifications/components/NotificationsPanel';
 import { NotificationsMainView } from '../../notifications/components/NotificationsMainView';
@@ -66,11 +65,21 @@ export default function Chat() {
     deleteNotification,
     clearAllNotifications,
   } = useNotifications(user);
-  const { callLogs, loading: callLogsLoading, addCallLog, deleteCallLog, clearCallHistory } = useCalls(user);
   const {
-    callState, callerInfo, callDuration, localStream, remoteStream, isMuted, isVideoOff, isScreenSharing,
-    startCall, acceptCall, rejectCall, endCall, toggleMute, toggleVideo, toggleScreenShare,
-  } = useWebRTC(user, membersMap, addCallLog);
+    callState,
+    activeRoomCalls,
+    startCall,
+    joinRoomCall,
+    setMembersMap: setCallMembersMap,
+    callLogs,
+    callLogsLoading,
+    deleteCallLog,
+    clearCallHistory,
+  } = useCall();
+
+  useEffect(() => {
+    setCallMembersMap(membersMap);
+  }, [membersMap, setCallMembersMap]);
 
   const [selectedCallLog, setSelectedCallLog] = useState<CallLog | null>(null);
 
@@ -309,30 +318,40 @@ export default function Chat() {
     }
   }
 
-  const handleStartCall = (toUserId: string | null, roomId: string, isVideo = false, userObj: any = null) => {
+  const handleStartCall = (toUserId: string | null, roomId: string | null, isVideo = false, userObj: any = null) => {
     let targetName = userObj?.name || userObj?.username;
     let targetProfileImage = userObj?.profileImage || userObj?.avatar;
+
+    if (!toUserId && roomId) {
+      if (!targetName && currentRoom?.id === roomId) {
+        targetName = currentRoom.name;
+      } else if (!targetName) {
+        const matchedRoom = rooms.find((r: Room) => r.id === roomId);
+        targetName = matchedRoom?.name || 'Group Channel';
+      }
+      targetName = targetName?.replace(/^#/, '');
+    }
 
     if (!targetName && toUserId && membersMap?.[toUserId]) {
       const m = membersMap[toUserId];
       targetName = typeof m === 'object' ? (m.name || m.username) : m;
       targetProfileImage = typeof m === 'object' ? (m.profileImage || m.avatar) : undefined;
     }
-    if (!targetName && conversations) {
+    if (!targetName && toUserId && conversations) {
       const c = conversations.find((con: any) => con.partner?.id === toUserId || con.partner?.userId === toUserId);
       if (c) {
         targetName = c.partner?.name || c.partner?.username;
         targetProfileImage = c.partner?.profileImage || c.partner?.avatar;
       }
     }
-    if (!targetName && callLogs) {
+    if (!targetName && toUserId && callLogs) {
       const l = callLogs.find((log: any) => log.partner?.id === toUserId || log.receiverId === toUserId);
       if (l) {
         targetName = l.partner?.name || l.partner?.username;
         targetProfileImage = l.partner?.profileImage || l.partner?.avatar;
       }
     }
-    if (!targetName && currentDM?.partner) {
+    if (!targetName && toUserId && currentDM?.partner) {
       const p = currentDM.partner as any;
       if (p.id === toUserId || p._id === toUserId) {
         targetName = p.name || p.username;
@@ -340,7 +359,7 @@ export default function Chat() {
       }
     }
 
-    startCall(toUserId, roomId, isVideo, targetName, targetProfileImage);
+    startCall(toUserId, roomId || undefined, isVideo, targetName, targetProfileImage);
   };
 
   const handleSelectRoom = (room: Room) => {
@@ -390,6 +409,9 @@ export default function Chat() {
           onStartCall={(toUserId, roomId, isVideo) => {
             handleStartCall(toUserId, roomId, isVideo);
           }}
+          activeRoomCall={currentRoom ? activeRoomCalls?.[currentRoom.id] : null}
+          onJoinRoomCall={(roomId) => joinRoomCall(roomId)}
+          canJoinRoomCall={callState === 'idle'}
           onForwardMessage={forwardMessage}
           onLeaveRoom={leaveRoom}
           onBlockUser={(targetUserId) => {
@@ -431,22 +453,6 @@ export default function Chat() {
         />
 
         {/* Global Modals & Overlays */}
-        <CallOverlay
-          callState={callState}
-          callerInfo={callerInfo}
-          callDuration={callDuration}
-          localStream={localStream}
-          remoteStream={remoteStream}
-          isMuted={isMuted}
-          isVideoOff={isVideoOff}
-          isScreenSharing={isScreenSharing}
-          onAccept={acceptCall}
-          onReject={rejectCall}
-          onEnd={endCall}
-          onToggleMute={toggleMute}
-          onToggleVideo={toggleVideo}
-          onToggleScreenShare={toggleScreenShare}
-        />
         {showCreateModal && (
           <CreateChannelModal
             onClose={() => setShowCreateModal(false)}
@@ -812,6 +818,23 @@ export default function Chat() {
                       className="flex-1 flex min-h-0 h-full w-full"
                     >
                       <div className="chat-area">
+                        {activeRoomCalls?.[currentRoom.id] && callState === 'idle' && (
+                          <div className="ongoing-call-banner">
+                            <div className="ongoing-call-info">
+                              <span className="ongoing-call-dot" />
+                              <span>
+                                Ongoing {activeRoomCalls[currentRoom.id].isVideo ? 'Video' : 'Audio'} Call &middot;{' '}
+                                {activeRoomCalls[currentRoom.id].participantCount} in call
+                              </span>
+                            </div>
+                            <button
+                              className="ongoing-call-join-btn"
+                              onClick={() => joinRoomCall(currentRoom.id)}
+                            >
+                              Join Call
+                            </button>
+                          </div>
+                        )}
                         {isPrivate && keyStatus !== 'ready' && keyStatus !== null && (
                           <div className="encryption-notice">
                             {keyStatus === 'waiting' ? 'Exchanging E2EE keys...' : 'Encryption key error'}
@@ -1055,23 +1078,6 @@ export default function Chat() {
           </motion.div>
         )}
       </AnimatePresence>
-
-      {/* WebRTC Call Overlay UI */}
-      <CallOverlay
-        callState={callState}
-        callerInfo={callerInfo}
-        localStream={localStream}
-        remoteStream={remoteStream}
-        isMuted={isMuted}
-        isVideoOff={isVideoOff}
-        isScreenSharing={isScreenSharing}
-        onAccept={acceptCall}
-        onReject={rejectCall}
-        onEndCall={endCall}
-        onToggleMute={toggleMute}
-        onToggleVideo={toggleVideo}
-        onToggleScreenShare={toggleScreenShare}
-      />
 
       {/* Quick Switcher Modal (Ctrl + K) */}
       <QuickSwitcherModal

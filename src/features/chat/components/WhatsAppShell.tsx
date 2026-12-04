@@ -46,6 +46,9 @@ interface WhatsAppShellProps {
   onDeleteForMe: (messageId: string) => void;
   onReact: (messageId: string, emoji: string) => void;
   onStartCall: (toUserId: string | null, roomId: string, isVideo: boolean) => void;
+  activeRoomCall?: { roomId: string; isVideo: boolean; participantCount: number } | null;
+  onJoinRoomCall?: (roomId: string) => void;
+  canJoinRoomCall?: boolean;
   onForwardMessage?: (target: any, message: Message) => Promise<void>;
   onLeaveRoom?: (roomId: string) => void;
   onBlockUser?: (userId: string) => void;
@@ -70,6 +73,9 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
   onDeleteForMe,
   onReact,
   onStartCall,
+  activeRoomCall,
+  onJoinRoomCall,
+  canJoinRoomCall = true,
   onForwardMessage,
   onLeaveRoom,
   onBlockUser,
@@ -510,6 +516,25 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
             onSearchClick={() => setShowInChatSearch((prev) => !prev)}
             onOpenInfo={() => setShowRightDrawer((prev) => !prev)}
           />
+
+          {/* Ongoing Group Call Join Banner */}
+          {!activeDM && activeRoom && activeRoomCall && canJoinRoomCall && (
+            <div className="ongoing-call-banner">
+              <div className="ongoing-call-info">
+                <span className="ongoing-call-dot" />
+                <span>
+                  Ongoing {activeRoomCall.isVideo ? 'Video' : 'Audio'} Call &middot;{' '}
+                  {activeRoomCall.participantCount} in call
+                </span>
+              </div>
+              <button
+                className="ongoing-call-join-btn"
+                onClick={() => onJoinRoomCall?.(activeRoom.id)}
+              >
+                Join Call
+              </button>
+            </div>
+          )}
 
           {/* In-chat search bar toggle */}
           <AnimatePresence>

@@ -157,13 +157,17 @@ export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStart
                     </div>
 
                     {/* Quick Call Back Buttons */}
-                    {log.partner?.id && (
+                    {(log.partner?.id || log.roomId) && (
                       <div className="call-item-actions">
                         <button
                           className="call-action-btn"
                           onClick={(e) => {
                             e.stopPropagation();
-                            onStartCall?.(log.partner.id, null, false, log.partner);
+                            if (log.roomId && !log.receiverId) {
+                              onStartCall?.(null, log.roomId, false, log.partner);
+                            } else {
+                              onStartCall?.(log.partner.id, null, false, log.partner);
+                            }
                           }}
                           title={`Voice call ${partnerName}`}
                         >
@@ -175,7 +179,11 @@ export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStart
                           className="call-action-btn video-btn"
                           onClick={(e) => {
                             e.stopPropagation();
-                            onStartCall?.(log.partner.id, null, true, log.partner);
+                            if (log.roomId && !log.receiverId) {
+                              onStartCall?.(null, log.roomId, true, log.partner);
+                            } else {
+                              onStartCall?.(log.partner.id, null, true, log.partner);
+                            }
                           }}
                           title={`Video call ${partnerName}`}
                         >

@@ -1,67 +1,157 @@
 import { useState, useEffect, useRef } from 'react';
 import { Video, Phone, Clock } from 'lucide-react';
+import type { RemotePeer } from '../hooks/useWebRTC';
+
+function PeerMediaTile({
+  peer,
+  isSpeakerMuted,
+  isVideoCall,
+  totalPeers,
+}: {
+  peer: RemotePeer;
+  isSpeakerMuted: boolean;
+  isVideoCall: boolean;
+  totalPeers: number;
+}) {
+  const mediaRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    if (mediaRef.current && peer?.stream) {
+      mediaRef.current.srcObject = peer.stream;
+    }
+  }, [peer?.stream]);
+
+  useEffect(() => {
+    if (mediaRef.current) {
+      mediaRef.current.muted = !!isSpeakerMuted;
+    }
+  }, [isSpeakerMuted]);
+
+  const hasLiveVideo =
+    !!isVideoCall &&
+    !peer?.isVideoOff &&
+    !!peer?.stream?.getVideoTracks?.().some((t) => t.readyState === 'live' && t.enabled);
+
+  const displayName = peer?.username || 'Participant';
+  const initial = displayName[0]?.toUpperCase() || 'P';
+
+  return (
+    <div className={`group-peer-tile ${totalPeers === 1 ? 'single-peer' : ''}`}>
+      <video
+        ref={mediaRef}
+        autoPlay
+        playsInline
+        muted={isSpeakerMuted}
+        className={`remote-video-el ${!hasLiveVideo ? 'hidden-video-audio-only' : ''}`}
+      />
+
+      {!hasLiveVideo && (
+        <div className="remote-video-placeholder">
+          <div className="remote-placeholder-avatar">
+            {peer?.profileImage ? (
+              <img src={peer.profileImage} alt={displayName} className="peer-tile-avatar-img" />
+            ) : (
+              initial
+            )}
+          </div>
+          <h3>{displayName}</h3>
+          <div className="remote-connecting-pill">
+            <span className="connecting-pulse-dot" />
+            <span>
+              {peer?.connectionState === 'connected'
+                ? isVideoCall
+                  ? 'Camera Off'
+                  : 'Connected'
+                : 'Connecting...'}
+            </span>
+          </div>
+        </div>
+      )}
+
+      <div className="peer-tile-footer">
+        <span className="peer-tile-name">{displayName}</span>
+        {peer?.isMuted && (
+          <span className="peer-tile-muted-badge" title="Microphone Muted">
+            Muted
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function CallOverlay({
   callState,
   callerInfo,
+  callDuration: externalDuration,
   localStream,
   remoteStream,
+  remotePeers = [],
   isMuted,
   isVideoOff,
   isScreenSharing,
+  callError,
+  onClearCallError,
   onAccept,
   onReject,
   onEndCall,
+  onEnd,
   onToggleMute,
   onToggleVideo,
   onToggleScreenShare,
 }: any) {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
-  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const [callDuration, setCallDuration] = useState(0);
+  const [internalDuration, setInternalDuration] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
 
-  // Attach local stream to video element
+  const handleEnd = onEndCall || onEnd;
+  const callDuration = typeof externalDuration === 'number' ? externalDuration : internalDuration;
+
   useEffect(() => {
     if (localVideoRef.current && localStream) {
       localVideoRef.current.srcObject = localStream;
     }
   }, [localStream]);
 
-  // Attach remote stream to video element
+  const firstPeerStream = remotePeers?.[0]?.stream || remoteStream || null;
   useEffect(() => {
-    if (remoteVideoRef.current && remoteStream) {
-      remoteVideoRef.current.srcObject = remoteStream;
+    if (remoteAudioRef.current && firstPeerStream) {
+      remoteAudioRef.current.srcObject = firstPeerStream;
     }
-  }, [remoteStream]);
+  }, [firstPeerStream]);
 
-  // Call duration timer
   useEffect(() => {
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.muted = isSpeakerMuted;
+    }
+  }, [isSpeakerMuted]);
+
+  useEffect(() => {
+    if (typeof externalDuration === 'number') return;
     if (callState !== 'connected') {
-      setCallDuration(0);
+      setInternalDuration(0);
       return;
     }
     const timer = setInterval(() => {
-      setCallDuration((prev) => prev + 1);
+      setInternalDuration((prev) => prev + 1);
     }, 1000);
     return () => clearInterval(timer);
-  }, [callState]);
+  }, [callState, externalDuration]);
 
-  // Format seconds to MM:SS
-  function formatTime(totalSeconds) {
+  function formatTime(totalSeconds: number) {
     const mins = Math.floor(totalSeconds / 60);
     const secs = totalSeconds % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   }
 
-  // Toggle Fullscreen with mobile Safari guard
   function toggleFullscreen() {
     if (!containerRef.current) return;
     const el = containerRef.current as any;
-    if (!document.fullscreenElement && !((document as any).webkitFullscreenElement)) {
+    if (!document.fullscreenElement && !(document as any).webkitFullscreenElement) {
       if (el.requestFullscreen) {
         el.requestFullscreen().catch((err: any) => console.warn('Fullscreen error:', err));
         setIsFullscreen(true);
@@ -79,15 +169,21 @@ export default function CallOverlay({
     }
   }
 
-  // Toggle Remote Audio (Speaker Mute)
   function toggleSpeaker() {
-    if (remoteVideoRef.current) {
-      remoteVideoRef.current.muted = !isSpeakerMuted;
-      setIsSpeakerMuted(!isSpeakerMuted);
-    }
+    setIsSpeakerMuted((prev) => !prev);
   }
 
   if (callState === 'idle') return null;
+
+  const isGroup = !!callerInfo?.isGroup;
+  const totalParticipants = (remotePeers?.length || 0) + 1;
+  const displayTitle = isGroup
+    ? callerInfo?.roomName
+      ? `#${callerInfo.roomName}`
+      : callerInfo?.fromUsername || 'Group Call'
+    : callerInfo?.fromUsername || 'User';
+
+  const showCompactAudioCard = callState === 'connected' && !callerInfo?.isVideo && !isGroup;
 
   return (
     <div className="call-overlay-container" ref={containerRef}>
@@ -109,8 +205,15 @@ export default function CallOverlay({
             <div className="incoming-pulse-ring" />
           </div>
           <div className="incoming-info">
-            <h4>Incoming {callerInfo?.isVideo ? 'Video' : 'Audio'} Call</h4>
-            <p>{callerInfo?.fromUsername || 'User'} is calling you...</p>
+            <h4>
+              Incoming {isGroup ? 'Group ' : ''}
+              {callerInfo?.isVideo ? 'Video' : 'Audio'} Call
+            </h4>
+            <p>
+              {isGroup && callerInfo?.roomName
+                ? `${callerInfo?.fromUsername || 'Someone'} started a call in #${callerInfo.roomName}`
+                : `${callerInfo?.fromUsername || 'User'} is calling you...`}
+            </p>
           </div>
           <div className="incoming-actions">
             <button className="call-btn decline" onClick={onReject} title="Decline Call">
@@ -124,7 +227,7 @@ export default function CallOverlay({
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
                 <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
               </svg>
-              Accept
+              {isGroup ? 'Join Call' : 'Accept'}
             </button>
           </div>
         </div>
@@ -137,12 +240,12 @@ export default function CallOverlay({
             {callerInfo?.profileImage ? (
               <img
                 src={callerInfo.profileImage}
-                alt={callerInfo.fromUsername || 'User'}
+                alt={displayTitle}
                 className="outgoing-avatar-img"
               />
             ) : (
               <div className="outgoing-avatar-fallback">
-                {(callerInfo?.fromUsername || 'U')[0].toUpperCase()}
+                {(displayTitle || 'U')[0].toUpperCase()}
               </div>
             )}
             <div className="outgoing-pulse-ring" />
@@ -150,9 +253,9 @@ export default function CallOverlay({
           <div className="call-type-indicator-badge" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
             {callerInfo?.isVideo ? <><Video size={14} /> Video Call</> : <><Phone size={14} /> Voice Call</>}
           </div>
-          <h4>Calling {callerInfo?.fromUsername || 'User'}...</h4>
-          <p className="call-status-subtitle">Ringing & establishing connection...</p>
-          <button className="call-btn decline big-cancel-btn" onClick={onEndCall} title="Cancel Call">
+          <h4>Calling {displayTitle}...</h4>
+          <p className="call-status-subtitle">Ringing &amp; establishing connection...</p>
+          <button className="call-btn decline big-cancel-btn" onClick={handleEnd} title="Cancel Call">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
               <line x1="18" y1="6" x2="6" y2="18" />
               <line x1="6" y1="6" x2="18" y2="18" />
@@ -164,32 +267,37 @@ export default function CallOverlay({
 
       {/* 3. Connected Active Call Screen */}
       {callState === 'connected' && (
-        !callerInfo?.isVideo ? (
-          /* COMPACT CONNECTED AUDIO CALL CARD (Same size as incoming/outgoing card) */
+        showCompactAudioCard ? (
           <div className="call-audio-connected-card">
-            <audio ref={remoteVideoRef} autoPlay playsInline style={{ display: 'none' }} />
+            <audio ref={remoteAudioRef} autoPlay playsInline style={{ display: 'none' }} />
 
             <div className="outgoing-avatar-wrap">
               {callerInfo?.profileImage ? (
                 <img
                   src={callerInfo.profileImage}
-                  alt={callerInfo.fromUsername || 'User'}
+                  alt={displayTitle}
                   className="outgoing-avatar-img"
                 />
               ) : (
                 <div className="outgoing-avatar-fallback">
-                  {(callerInfo?.fromUsername || 'U')[0].toUpperCase()}
+                  {(displayTitle || 'U')[0].toUpperCase()}
                 </div>
               )}
               <div className="outgoing-pulse-ring" />
             </div>
 
-            <h4 className="audio-card-name">{callerInfo?.fromUsername || 'User'}</h4>
+            <h4 className="audio-card-name">{displayTitle}</h4>
 
             <div className="audio-card-timer-row">
               <span className="audio-live-dot" />
               <span className="audio-timer-text">{formatTime(callDuration)}</span>
             </div>
+
+            {callError && (
+              <div className="call-error-banner" onClick={onClearCallError}>
+                <span>{callError}</span>
+              </div>
+            )}
 
             <div className="audio-card-actions-row">
               <button
@@ -221,7 +329,7 @@ export default function CallOverlay({
 
               <button
                 className="audio-card-btn end-call-btn"
-                onClick={onEndCall}
+                onClick={handleEnd}
                 title="End Call"
               >
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -231,14 +339,17 @@ export default function CallOverlay({
             </div>
           </div>
         ) : (
-          /* FULLSCREEN VIDEO CALL SCREEN */
+          /* FULLSCREEN VIDEO / GROUP CALL SCREEN */
           <div className="call-active-grid">
-            {/* Top Bar Header Overlay */}
             <div className="call-top-bar">
               <div className="call-top-user">
                 <div className="call-status-dot" />
-                <span className="call-username">{callerInfo?.fromUsername || 'Peer'}</span>
-                <span className="call-hd-tag">HD 1080p</span>
+                <span className="call-username">{displayTitle}</span>
+                {isGroup ? (
+                  <span className="call-hd-tag">{totalParticipants} IN CALL</span>
+                ) : (
+                  <span className="call-hd-tag">HD</span>
+                )}
               </div>
               <div className="call-timer-badge">
                 <span className="timer-icon" style={{ display: 'inline-flex', alignItems: 'center' }}><Clock size={13} /></span>
@@ -246,26 +357,43 @@ export default function CallOverlay({
               </div>
             </div>
 
-            {/* Main Remote Video Container */}
-            <div className="remote-video-container">
-              <video
-                ref={remoteVideoRef}
-                autoPlay
-                playsInline
-                className={`remote-video-el ${!remoteStream ? 'hidden-video' : ''}`}
-              />
+            {callError && (
+              <div className="call-error-banner floating" onClick={onClearCallError}>
+                <span>{callError}</span>
+              </div>
+            )}
 
-              {/* Placeholder when remote stream is not yet active */}
-              {!remoteStream && (
+            <div className="remote-video-container">
+              {remotePeers.length === 0 ? (
                 <div className="remote-video-placeholder">
                   <div className="remote-placeholder-avatar">
-                    {(callerInfo?.fromUsername || 'P')[0].toUpperCase()}
+                    {(displayTitle || 'P')[0].toUpperCase()}
                   </div>
-                  <h3>{callerInfo?.fromUsername || 'Peer'}</h3>
+                  <h3>{displayTitle}</h3>
                   <div className="remote-connecting-pill">
                     <span className="connecting-pulse-dot" />
-                    <span>Connecting Video Stream...</span>
+                    <span>
+                      {isGroup
+                        ? 'Ringing group members — waiting for others to join...'
+                        : 'Connecting Video Stream...'}
+                    </span>
                   </div>
+                </div>
+              ) : (
+                <div
+                  className={`group-call-grid peers-${Math.min(remotePeers.length, 6)} ${
+                    remotePeers.length > 6 ? 'peers-many' : ''
+                  }`}
+                >
+                  {remotePeers.map((peer: RemotePeer) => (
+                    <PeerMediaTile
+                      key={peer.userId}
+                      peer={peer}
+                      isSpeakerMuted={isSpeakerMuted}
+                      isVideoCall={!!callerInfo?.isVideo}
+                      totalPeers={remotePeers.length}
+                    />
+                  ))}
                 </div>
               )}
 
@@ -276,9 +404,9 @@ export default function CallOverlay({
                   autoPlay
                   playsInline
                   muted
-                  className={`local-pip-el ${isVideoOff ? 'video-off' : ''}`}
+                  className={`local-pip-el ${isVideoOff && !isScreenSharing ? 'video-off' : ''}`}
                 />
-                {isVideoOff && (
+                {isVideoOff && !isScreenSharing && (
                   <div className="pip-avatar-fallback">
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                       <line x1="1" y1="1" x2="23" y2="23" />
@@ -287,13 +415,12 @@ export default function CallOverlay({
                     <span>Camera Off</span>
                   </div>
                 )}
-                <div className="pip-user-label">You</div>
+                <div className="pip-user-label">{isScreenSharing ? 'Sharing' : 'You'}</div>
               </div>
             </div>
 
             {/* Bottom Floating Control Dock */}
             <div className="call-controls-bar">
-              {/* Microphone Toggle */}
               <button
                 className={`control-btn ${isMuted ? 'active-red' : ''}`}
                 onClick={onToggleMute}
@@ -307,35 +434,36 @@ export default function CallOverlay({
                 <span>{isMuted ? 'Unmute' : 'Mute'}</span>
               </button>
 
-              {/* Camera Toggle */}
-              <button
-                className={`control-btn ${isVideoOff ? 'active-red' : ''}`}
-                onClick={onToggleVideo}
-                title={isVideoOff ? 'Turn Camera On' : 'Turn Camera Off'}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                  <polygon points="23 7 16 12 23 17 23 7" />
-                  <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
-                  {isVideoOff && <line x1="1" y1="1" x2="23" y2="23" />}
-                </svg>
-                <span>{isVideoOff ? 'Cam On' : 'Cam Off'}</span>
-              </button>
+              {callerInfo?.isVideo && (
+                <button
+                  className={`control-btn ${isVideoOff ? 'active-red' : ''}`}
+                  onClick={onToggleVideo}
+                  title={isVideoOff ? 'Turn Camera On' : 'Turn Camera Off'}
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <polygon points="23 7 16 12 23 17 23 7" />
+                    <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+                    {isVideoOff && <line x1="1" y1="1" x2="23" y2="23" />}
+                  </svg>
+                  <span>{isVideoOff ? 'Cam On' : 'Cam Off'}</span>
+                </button>
+              )}
 
-              {/* Screen Share Toggle */}
-              <button
-                className={`control-btn ${isScreenSharing ? 'active-blue' : ''}`}
-                onClick={onToggleScreenShare}
-                title={isScreenSharing ? 'Stop Sharing Screen' : 'Share Screen'}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
-                  <line x1="8" y1="21" x2="16" y2="21" />
-                  <line x1="12" y1="17" x2="12" y2="21" />
-                </svg>
-                <span>{isScreenSharing ? 'Stop Share' : 'Share'}</span>
-              </button>
+              {callerInfo?.isVideo && (
+                <button
+                  className={`control-btn ${isScreenSharing ? 'active-blue' : ''}`}
+                  onClick={onToggleScreenShare}
+                  title={isScreenSharing ? 'Stop Sharing Screen' : 'Share Screen'}
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
+                    <line x1="8" y1="21" x2="16" y2="21" />
+                    <line x1="12" y1="17" x2="12" y2="21" />
+                  </svg>
+                  <span>{isScreenSharing ? 'Stop Share' : 'Share'}</span>
+                </button>
+              )}
 
-              {/* Speaker Mute Toggle */}
               <button
                 className={`control-btn ${isSpeakerMuted ? 'active-red' : ''}`}
                 onClick={toggleSpeaker}
@@ -352,7 +480,6 @@ export default function CallOverlay({
                 <span>{isSpeakerMuted ? 'Unmute Audio' : 'Audio'}</span>
               </button>
 
-              {/* Fullscreen Toggle */}
               <button
                 className={`control-btn ${isFullscreen ? 'active-blue' : ''}`}
                 onClick={toggleFullscreen}
@@ -368,16 +495,15 @@ export default function CallOverlay({
                 <span>{isFullscreen ? 'Exit Full' : 'Fullscreen'}</span>
               </button>
 
-              {/* Prominent Red END CALL Button */}
               <button
                 className="control-btn end-call-main"
-                onClick={onEndCall}
-                title="End Call Now"
+                onClick={handleEnd}
+                title={isGroup ? 'Leave Call' : 'End Call Now'}
               >
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91" />
                 </svg>
-                <span>End Call</span>
+                <span>{isGroup ? 'Leave' : 'End Call'}</span>
               </button>
             </div>
           </div>

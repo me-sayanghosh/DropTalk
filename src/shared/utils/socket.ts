@@ -4,6 +4,24 @@ import { api, getRefreshToken, setTokens } from './api';
 
 let socket: Socket | null = null;
 const reconnectCallbacks = new Set<() => void>();
+const socketChangeListeners = new Set<(sock: Socket | null) => void>();
+
+function notifySocketChange(): void {
+  socketChangeListeners.forEach((cb) => {
+    try {
+      cb(socket);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
+
+export function onSocketChange(callback: (sock: Socket | null) => void): () => void {
+  socketChangeListeners.add(callback);
+  return () => {
+    socketChangeListeners.delete(callback);
+  };
+}
 
 interface OfflineQueueItem {
   event: string;
@@ -227,6 +245,7 @@ export function connectSocket(accessToken: string): Socket | null {
 
   socket.on('connect', () => {
     flushOfflineQueue();
+    notifySocketChange();
     reconnectCallbacks.forEach((cb) => {
       try {
         cb();
@@ -255,6 +274,7 @@ export function connectSocket(accessToken: string): Socket | null {
     }
   });
 
+  notifySocketChange();
   return socket;
 }
 
@@ -267,6 +287,7 @@ export function updateSocketToken(newToken: string): void {
 }
 
 export function getSocket(): Socket | null {
+  notifySocketChange();
   return socket;
 }
 
@@ -277,6 +298,7 @@ export function disconnectSocket(): void {
     socket = null;
   }
   reconnectCallbacks.clear();
+  notifySocketChange();
 }
 
 if (typeof window !== 'undefined') {
