@@ -47,7 +47,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             category: payload.category || payload.type || type,
             type: payload.type || type,
           }
-        : { id, message: typeof payload === 'string' ? payload : (payload as any)?.message || '', type };
+        : { id, message: String(payload), type };
 
     setToasts((prev) => [...prev, toastObj]);
 

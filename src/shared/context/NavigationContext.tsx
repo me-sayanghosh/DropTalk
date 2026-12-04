@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import type { NavigationDirection } from '../utils/animations';
 
@@ -90,16 +90,19 @@ export function NavigationProvider({ children }: { children: React.ReactNode }) 
     [router]
   );
 
+  const value = useMemo(
+    () => ({
+      direction,
+      setDirection,
+      navigateForward,
+      navigateBack,
+      historyStack: stackRef.current,
+    }),
+    [direction, navigateForward, navigateBack],
+  );
+
   return (
-    <NavigationContext.Provider
-      value={{
-        direction,
-        setDirection,
-        navigateForward,
-        navigateBack,
-        historyStack: stackRef.current,
-      }}
-    >
+    <NavigationContext.Provider value={value}>
       {children}
     </NavigationContext.Provider>
   );
