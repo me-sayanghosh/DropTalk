@@ -449,7 +449,17 @@ router.put('/profile', requireAuth, async (req, res) => {
 
 router.put('/username', requireAuth, async (req, res) => {
   try {
-    const { username } = req.body || {};
+    const { username, skip } = req.body || {};
+    if (skip === true) {
+      const skippedUser = await User.findByIdAndUpdate(
+        req.user.id,
+        { needsUsername: false },
+        { new: true },
+      );
+      if (!skippedUser) return res.status(404).json({ error: 'not found' });
+      return res.json({ user: skippedUser.toClient() });
+    }
+
     const clean = typeof username === 'string' ? username.trim() : '';
     if (!clean) return res.status(400).json({ error: 'username required' });
 

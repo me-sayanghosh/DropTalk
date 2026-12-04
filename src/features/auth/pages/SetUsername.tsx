@@ -2,7 +2,6 @@
 
 import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import Link from 'next/link';
 import { motion } from 'framer-motion';
 import { useAuth } from '../../../shared/context/AuthContext';
 import { api } from '../../../shared/utils/api';
@@ -26,6 +25,21 @@ export default function SetUsername() {
     } catch (err: unknown) {
       const axiosErr = err as { response?: { data?: { error?: string } }; message?: string };
       setErr(axiosErr.response?.data?.error || axiosErr.message || 'Failed to set username');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSkip() {
+    setErr('');
+    setBusy(true);
+    try {
+      const { data } = await api.put('/auth/username', { skip: true });
+      setUser(data.user);
+      router.push('/chat');
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { error?: string } }; message?: string };
+      setErr(axiosErr.response?.data?.error || axiosErr.message || 'Failed to skip username setup');
     } finally {
       setBusy(false);
     }
@@ -89,9 +103,14 @@ export default function SetUsername() {
         </form>
 
         <div className="bauhaus-auth-footer-skip">
-          <Link href="/chat" className="bauhaus-link-btn">
+          <button
+            type="button"
+            onClick={handleSkip}
+            disabled={busy}
+            className="bauhaus-link-btn"
+          >
             SKIP FOR NOW &rarr;
-          </Link>
+          </button>
         </div>
       </motion.div>
     </div>

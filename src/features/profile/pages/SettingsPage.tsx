@@ -114,13 +114,16 @@ export default function SettingsPage() {
   );
 
   useEffect(() => {
-    const prevIdx = VALID_SECTIONS.indexOf(activeSection);
-    const nextIdx = VALID_SECTIONS.indexOf(sectionParam);
-    if (prevIdx !== nextIdx) {
-      setSectionDirection(nextIdx >= prevIdx ? 1 : -1);
-      setActiveSection(sectionParam);
-    }
-  }, [sectionParam, activeSection]);
+    setActiveSection((prev) => {
+      const prevIdx = VALID_SECTIONS.indexOf(prev);
+      const nextIdx = VALID_SECTIONS.indexOf(sectionParam);
+      if (prevIdx !== nextIdx) {
+        setSectionDirection(nextIdx >= prevIdx ? 1 : -1);
+        return sectionParam;
+      }
+      return prev;
+    });
+  }, [sectionParam]);
 
   useEffect(() => {
     const handlePopState = (e: PopStateEvent) => {
@@ -265,7 +268,7 @@ export default function SettingsPage() {
                   <PrivacySettingsSection user={user} onUserUpdated={setUser} onLogout={logout} />
                 )}
                 {activeSection === 'notifications' && (
-                  <NotificationsSettingsSection onUserUpdated={setUser} />
+                  <NotificationsSettingsSection user={user} onUserUpdated={setUser} />
                 )}
                 {activeSection === 'shortcuts' && <ShortcutsSettingsSection />}
                 {activeSection === 'help' && <HelpFeedbackSection />}

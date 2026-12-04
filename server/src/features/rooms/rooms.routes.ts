@@ -11,6 +11,32 @@ import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
 
 const router = Router();
+
+// Public pre-auth invite preview for landing pages (/invite/[code], /join/[code])
+router.get('/invite/:inviteCode', async (req, res) => {
+  try {
+    const inviteCode = String(req.params.inviteCode || '').trim();
+    if (!inviteCode) {
+      return res.status(400).json({ error: 'invalid or expired invite code' });
+    }
+    const room = await Room.findOne({ inviteCode });
+    if (!room) return res.status(404).json({ error: 'invalid or expired invite code' });
+    if (room.expiresAt && room.expiresAt <= new Date()) {
+      return res.status(410).json({ error: 'invalid or expired invite code' });
+    }
+
+    res.json({
+      id: room._id.toString(),
+      name: room.name,
+      groupIcon: room.groupIcon,
+      groupDescription: room.groupDescription,
+      membersCount: room.members.length,
+    });
+  } catch (err) {
+    res.status(500).json({ error: getErrorMessage(err, 'Failed to load invite preview') });
+  }
+});
+
 router.use(requireAuth);
 
 router.param('roomId', (_req, res, next, id) => {
@@ -581,23 +607,6 @@ router.post('/:roomId/invite-code', async (req, res) => {
     }
 
     res.json({ inviteCode: room.inviteCode });
-  } catch (err) {
-    handleError(res, err);
-  }
-});
-
-router.get('/invite/:inviteCode', async (req, res) => {
-  try {
-    const room = await Room.findOne({ inviteCode: req.params.inviteCode });
-    if (!room) return res.status(404).json({ error: 'invalid or expired invite code' });
-
-    res.json({
-      id: room._id.toString(),
-      name: room.name,
-      groupIcon: room.groupIcon,
-      groupDescription: room.groupDescription,
-      membersCount: room.members.length,
-    });
   } catch (err) {
     handleError(res, err);
   }

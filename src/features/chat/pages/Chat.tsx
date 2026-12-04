@@ -28,6 +28,7 @@ import ClassicChatModals from '../components/ClassicChatModals';
 import UserProfileCard from '../components/UserProfileCard';
 import CreateChannelModal from '../components/CreateChannelModal';
 import QuickSwitcherModal from '../components/QuickSwitcherModal';
+import KeyboardShortcutsModal from '../components/KeyboardShortcutsModal';
 import {
   findDMByTarget,
   getApiErrorMessage,
@@ -51,7 +52,7 @@ export default function Chat() {
   const showToast = toastCtx?.showToast;
   const [notifFilter, setNotifFilter] = useState<NotificationFilter>('all');
   const {
-    user, logout, rooms, roomsLoading, currentRoom, displayMessages, online, members,
+    user, logout, rooms, roomsLoading, currentRoom, clearCurrentRoom, displayMessages, online, members,
     typingUsers, readReceipts, threadMessage, setThreadMessage,
     threadCounts, keyStatus, currentInput, setCurrentInput,
     memberRooms, pendingRooms, replyTo, setReplyTo, replyToData, membersMap,
@@ -64,7 +65,7 @@ export default function Chat() {
   } = useChat();
 
   const {
-    conversations, currentDM, dmMessages, loading: dmLoading,
+    conversations, currentDM, setCurrentDM, dmMessages, loading: dmLoading,
     pendingCount, openDM, sendDMRequest, sendDMMessage, acceptDM, removeDM, fetchConversations,
   } = useDM();
 
@@ -148,6 +149,7 @@ export default function Chat() {
         const targetDmId = dmMatch[1];
         const found = findDMByTarget(conversations, targetDmId);
         if (found && currentDM?.id !== found.id) {
+          clearCurrentRoom();
           openDM(found);
         }
         setMobileActiveView('chat');
@@ -161,6 +163,7 @@ export default function Chat() {
         const targetRoomId = chMatch[1];
         const found = rooms.find((r) => getEntityId(r) === targetRoomId);
         if (found && currentRoom?.id !== found.id) {
+          setCurrentDM(null);
           selectRoom(found);
         }
         setMobileActiveView('chat');
@@ -226,6 +229,7 @@ export default function Chat() {
 
     if (isDM) {
       setNavRailTab('dm');
+      clearCurrentRoom();
       const freshConvos = await fetchConversations();
       const listToSearch = (freshConvos && freshConvos.length > 0) ? freshConvos : conversations;
 
@@ -238,6 +242,7 @@ export default function Chat() {
 
       if (targetDM) {
         await openDM(targetDM);
+        router.replace(`/dm/${getEntityId(targetDM)}`);
       } else if (notifRoomId) {
         const fallbackPartner: User = notif.actor || {
           id: notif.actorId || '',
@@ -250,12 +255,15 @@ export default function Chat() {
           isDM: true,
           partner: fallbackPartner,
         });
+        router.replace(`/dm/${notifRoomId}`);
       }
     } else {
       setNavRailTab('chat');
+      setCurrentDM(null);
       const targetRoom = rooms.find((r) => getEntityId(r) === notifRoomId);
       if (targetRoom) {
         selectRoom(targetRoom);
+        router.replace(`/channels/${getEntityId(targetRoom)}`);
       }
     }
   }
@@ -331,6 +339,7 @@ export default function Chat() {
   };
 
   const handleSelectRoom = (room: Room) => {
+    setCurrentDM(null);
     selectRoom(room);
     setMobileActiveView('chat');
     if (pathname !== `/channels/${room.id}`) {
@@ -339,6 +348,7 @@ export default function Chat() {
   };
 
   const handleOpenDM = async (convo: DMConversation) => {
+    clearCurrentRoom();
     await openDM(convo);
     setMobileActiveView('chat');
     if (pathname !== `/dm/${convo.id}`) {
@@ -430,13 +440,22 @@ export default function Chat() {
         {showQuickSwitcher && (
           <QuickSwitcherModal
             rooms={rooms}
+            conversations={conversations}
             onSelectRoom={(r) => {
               handleSelectRoom(r);
+              setShowQuickSwitcher(false);
+            }}
+            onSelectDM={(dm) => {
+              handleOpenDM(dm);
               setShowQuickSwitcher(false);
             }}
             onClose={() => setShowQuickSwitcher(false)}
           />
         )}
+        <KeyboardShortcutsModal
+          isOpen={showShortcutsModal}
+          onClose={() => setShowShortcutsModal(false)}
+        />
         {selectedProfileUser && (
           <UserProfileCard
             user={selectedProfileUser}
@@ -951,8 +970,8 @@ export default function Chat() {
         onSelectRoom={selectRoom}
         showQuickSwitcher={showQuickSwitcher}
         onCloseQuickSwitcher={() => setShowQuickSwitcher(false)}
-        onSelectQuickChannel={(room) => { setNavRailTab('chat'); selectRoom(room); }}
-        onSelectQuickDM={(convo) => { setNavRailTab('dm'); openDM(convo); }}
+        onSelectQuickChannel={(room) => { setNavRailTab('chat'); setCurrentDM(null); selectRoom(room); }}
+        onSelectQuickDM={(convo) => { setNavRailTab('dm'); clearCurrentRoom(); openDM(convo); }}
         showShortcutsModal={showShortcutsModal}
         onCloseShortcutsModal={() => setShowShortcutsModal(false)}
       />

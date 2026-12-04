@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { usePathname } from 'next/navigation';
 import { motion } from 'framer-motion';
 import { pageTransitionVariants } from '../shared/utils/animations';
@@ -22,17 +22,19 @@ function getRouteGroup(pathname: string): string {
   return pathname;
 }
 
+let isClientHydrated = false;
 let lastAnimatedGroup: string | null = null;
 
 export default function Template({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() || '/';
   const { direction } = useNavigation();
   const group = getRouteGroup(pathname);
-  const shouldAnimateRef = useRef<boolean>(lastAnimatedGroup !== group);
+  const shouldAnimateRef = useRef<boolean>(isClientHydrated && lastAnimatedGroup !== group);
 
-  if (lastAnimatedGroup !== group) {
+  useEffect(() => {
+    isClientHydrated = true;
     lastAnimatedGroup = group;
-  }
+  }, [group]);
 
   return (
     <motion.div

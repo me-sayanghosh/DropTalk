@@ -736,7 +736,7 @@ export default function useChat() {
   const selectRoom = useCallback(async (room: Room | null) => {
     if (!room) return;
     const prevRoomId = currentRoomRef.current;
-    const socket = socketRef.current;
+    const socket = socketRef.current || getSocket();
     if (prevRoomId && prevRoomId !== room.id && socket) {
       socket.emit('room:leave', { roomId: prevRoomId });
     }
@@ -1271,6 +1271,25 @@ export default function useChat() {
     }
   }, []);
 
+  const clearCurrentRoom = useCallback(() => {
+    const prevRoomId = currentRoomRef.current;
+    const socket = socketRef.current || getSocket();
+    if (prevRoomId && socket) {
+      socket.emit('room:leave', { roomId: prevRoomId });
+    }
+    currentRoomRef.current = null;
+    setCurrentRoom(null);
+    setMessages([]);
+    setOnline([]);
+    setMembers([]);
+    setTypingUsers([]);
+    setThreadMessage(null);
+    setThreadCounts({});
+    setDecryptedMessages({});
+    setKeyStatus(null);
+    setReplyTo(null);
+  }, []);
+
   return {
     user,
     logout,
@@ -1278,6 +1297,7 @@ export default function useChat() {
     roomsLoading,
     setRooms,
     currentRoom,
+    clearCurrentRoom,
     messages,
     displayMessages,
     online,

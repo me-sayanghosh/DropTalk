@@ -1,30 +1,46 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import type { NotificationSettings, User } from '../../../types';
 import { api } from '../../../shared/utils/api';
 
 interface NotificationsSettingsSectionProps {
+  user: User | null;
   onUserUpdated: (user: User) => void;
 }
 
 export const NotificationsSettingsSection: React.FC<NotificationsSettingsSectionProps> = ({
+  user,
   onUserUpdated,
 }) => {
-  const [groupNotifications, setGroupNotifications] = useState(() =>
-    typeof window === 'undefined' ? true : localStorage.getItem('settings_groupNotif') !== 'false'
+  const [groupNotifications, setGroupNotifications] = useState(
+    user?.notificationSettings?.groupNotifications ?? true
   );
-  const [dmNotifications, setDmNotifications] = useState(() =>
-    typeof window === 'undefined' ? true : localStorage.getItem('settings_dmNotif') !== 'false'
+  const [dmNotifications, setDmNotifications] = useState(
+    user?.notificationSettings?.directNotifications ?? true
   );
-  const [backgroundSync, setBackgroundSync] = useState(() =>
-    typeof window === 'undefined' ? true : localStorage.getItem('settings_bgSync') !== 'false'
+  const [backgroundSync, setBackgroundSync] = useState(
+    user?.notificationSettings?.backgroundSync ?? true
   );
+
+  useEffect(() => {
+    if (!user?.notificationSettings) return;
+    if (typeof user.notificationSettings.groupNotifications === 'boolean') {
+      setGroupNotifications(user.notificationSettings.groupNotifications);
+    }
+    if (typeof user.notificationSettings.directNotifications === 'boolean') {
+      setDmNotifications(user.notificationSettings.directNotifications);
+    }
+    if (typeof user.notificationSettings.backgroundSync === 'boolean') {
+      setBackgroundSync(user.notificationSettings.backgroundSync);
+    }
+  }, [user?.notificationSettings]);
 
   async function updateNotifSetting(
     payload: Partial<NotificationSettings>,
     localStorageKey: string,
-    next: boolean
+    next: boolean,
+    revert: () => void,
   ) {
     if (typeof window !== 'undefined') {
       localStorage.setItem(localStorageKey, String(next));
@@ -35,6 +51,10 @@ export const NotificationsSettingsSection: React.FC<NotificationsSettingsSection
         onUserUpdated(data.user);
       }
     } catch (err: unknown) {
+      revert();
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(localStorageKey, String(!next));
+      }
       console.error('Failed to update notification settings:', err);
     }
   }
@@ -57,9 +77,10 @@ export const NotificationsSettingsSection: React.FC<NotificationsSettingsSection
               type="checkbox"
               checked={groupNotifications}
               onChange={() => {
-                const next = !groupNotifications;
+                const prev = groupNotifications;
+                const next = !prev;
                 setGroupNotifications(next);
-                updateNotifSetting({ groupNotifications: next }, 'settings_groupNotif', next);
+                updateNotifSetting({ groupNotifications: next }, 'settings_groupNotif', next, () => setGroupNotifications(prev));
               }}
             />
             <span className="toggle-slider" />
@@ -76,9 +97,10 @@ export const NotificationsSettingsSection: React.FC<NotificationsSettingsSection
               type="checkbox"
               checked={dmNotifications}
               onChange={() => {
-                const next = !dmNotifications;
+                const prev = dmNotifications;
+                const next = !prev;
                 setDmNotifications(next);
-                updateNotifSetting({ directNotifications: next }, 'settings_dmNotif', next);
+                updateNotifSetting({ directNotifications: next }, 'settings_dmNotif', next, () => setDmNotifications(prev));
               }}
             />
             <span className="toggle-slider" />
@@ -95,9 +117,10 @@ export const NotificationsSettingsSection: React.FC<NotificationsSettingsSection
               type="checkbox"
               checked={backgroundSync}
               onChange={() => {
-                const next = !backgroundSync;
+                const prev = backgroundSync;
+                const next = !prev;
                 setBackgroundSync(next);
-                updateNotifSetting({ backgroundSync: next }, 'settings_bgSync', next);
+                updateNotifSetting({ backgroundSync: next }, 'settings_bgSync', next, () => setBackgroundSync(prev));
               }}
             />
             <span className="toggle-slider" />
