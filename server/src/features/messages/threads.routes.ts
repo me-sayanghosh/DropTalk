@@ -1,25 +1,32 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { Message } from './message.model';
 import { Room } from '../rooms/room.model';
 import { requireAuth } from '../../shared/middleware/auth';
 import { getIO } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
+import { getErrorMessage } from '../../shared/utils/helpers';
 
 const router = Router();
-
 router.use(requireAuth);
+
+async function checkRoomAccess(roomId: string, userId: string, res: Response) {
+  const room = await Room.findById(roomId);
+  if (!room) {
+    res.status(404).json({ error: 'room not found' });
+    return null;
+  }
+  if (room.type === 'private' && !room.members.some((m) => m.user.toString() === userId)) {
+    res.status(403).json({ error: 'not a member of this private room' });
+    return null;
+  }
+  return room;
+}
 
 router.get('/:roomId/messages/:messageId/replies', async (req, res) => {
   try {
     const { roomId, messageId } = req.params;
-
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    if (room.type === 'private') {
-      const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-      if (!isMember) return res.status(403).json({ error: 'not a member of this private room' });
-    }
+    const room = await checkRoomAccess(String(roomId), req.user.id, res);
+    if (!room) return;
 
     const parent = await Message.findOne({ _id: messageId, room: roomId });
     if (!parent) return res.status(404).json({ error: 'message not found' });
@@ -30,18 +37,19 @@ router.get('/:roomId/messages/:messageId/replies', async (req, res) => {
       .limit(100);
 
     const filtered = replies.filter(
-      (m) => !(m.deletedFor || []).some((id) => id.toString() === req.user.id)
+      (m) => !(m.deletedFor || []).some((id) => id.toString() === req.user.id),
     );
 
     res.json({ replies: filtered.map((m) => m.toClient()) });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Internal server error' });
+  } catch (err) {
+    res.status(500).json({ error: getErrorMessage(err) });
   }
 });
 
-const handlePostThreadReply = async (req: any, res: any) => {
+async function handlePostThreadReply(req: Request, res: Response) {
   try {
-    const { roomId, messageId } = req.params;
+    const roomId = String(req.params.roomId);
+    const messageId = String(req.params.messageId);
     const { text = '', attachments = [], clientMsgId } = req.body || {};
     const trimmed = typeof text === 'string' ? text.trim() : '';
 
@@ -49,21 +57,16 @@ const handlePostThreadReply = async (req: any, res: any) => {
       return res.status(400).json({ error: 'message text or attachment required' });
     }
 
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    if (room.type === 'private') {
-      const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-      if (!isMember) return res.status(403).json({ error: 'not a member of this private room' });
-    }
+    const room = await checkRoomAccess(roomId, req.user.id, res);
+    if (!room) return;
 
     const parent = await Message.findOne({ _id: messageId, room: roomId });
     if (!parent) return res.status(404).json({ error: 'parent message not found' });
 
     if (clientMsgId) {
-      const existing = await Message.findOne({ clientMsgId }).populate('sender', 'username profileImage').lean();
+      const existing = await Message.findOne({ clientMsgId }).populate('sender', 'username profileImage');
       if (existing) {
-        return res.json({ ok: true, message: (existing as any) });
+        return res.json({ ok: true, message: existing.toClient() });
       }
     }
 
@@ -78,7 +81,7 @@ const handlePostThreadReply = async (req: any, res: any) => {
 
     const populated = await Message.findById(reply._id).populate('sender', 'username profileImage');
     const payload = {
-      ...populated.toClient(),
+      ...populated!.toClient(),
       sender: { id: req.user.id, username: req.user.username },
       senderUsername: req.user.username,
     };
@@ -96,25 +99,18 @@ const handlePostThreadReply = async (req: any, res: any) => {
     }
 
     res.status(201).json({ ok: true, message: payload });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Internal server error' });
+  } catch (err) {
+    res.status(500).json({ error: getErrorMessage(err) });
   }
-};
+}
 
 router.post('/:roomId/messages/:messageId/reply', handlePostThreadReply);
 router.post('/:roomId/messages/:messageId/replies', handlePostThreadReply);
 
 router.get('/:roomId/threads', async (req, res) => {
   try {
-    const { roomId } = req.params;
-
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    if (room.type === 'private') {
-      const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-      if (!isMember) return res.status(403).json({ error: 'not a member of this private room' });
-    }
+    const room = await checkRoomAccess(String(req.params.roomId), req.user.id, res);
+    if (!room) return;
 
     const threads = await Message.aggregate([
       { $match: { room: room._id, parentMessage: null, deleted: { $ne: true } } },
@@ -178,8 +174,8 @@ router.get('/:roomId/threads', async (req, res) => {
     ]);
 
     res.json({ threads });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Internal server error' });
+  } catch (err) {
+    res.status(500).json({ error: getErrorMessage(err) });
   }
 });
 

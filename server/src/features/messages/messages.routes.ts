@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import mongoose from 'mongoose';
 import { Message } from './message.model';
 import { Room } from '../rooms/room.model';
@@ -8,9 +8,28 @@ import { cacheService } from '../../shared/cache/cache.service';
 import { getIO } from '../../shared/socket/index';
 import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { createNotification } from '../notifications/notifications.service';
+import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 
 const router = Router();
-const slowModeMap = new Map();
+const slowModeMap = new Map<string, number>();
+
+const DISAPPEARING_MS: Record<string, number> = {
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  '90d': 90 * 24 * 60 * 60 * 1000,
+};
+
+interface PopulatedSender {
+  _id?: mongoose.Types.ObjectId | string;
+  username?: string;
+  profileImage?: string;
+}
+
+interface ReplyToSummary {
+  id: string;
+  senderUsername: string;
+  text: string;
+}
 
 function parseMentions(text: string) {
   const matches = text.match(/@(\w+)/g) || [];
@@ -23,73 +42,98 @@ async function resolveMentionIds(usernames: string[], senderId: string) {
   return users.map((u) => u._id).filter((id) => id.toString() !== senderId);
 }
 
+async function findExistingByClientMsgId(clientMsgId: string, fallbackUser: { id: string; username: string }) {
+  const existing = await Message.findOne({ clientMsgId }).populate('sender', 'username profileImage');
+  if (!existing) return null;
+  const client = existing.toClient();
+  return {
+    ...client,
+    sender: client.sender || { id: fallbackUser.id, username: fallbackUser.username },
+    senderUsername: client.senderUsername || fallbackUser.username,
+  };
+}
+
+async function verifyRoomAccess(
+  roomId: string,
+  userId: string,
+  res: Response,
+  requireMembership = false,
+) {
+  const room = await Room.findById(roomId);
+  if (!room) {
+    res.status(404).json({ error: 'room not found' });
+    return null;
+  }
+  if (requireMembership || room.type === 'private') {
+    const isMember = room.members.some((m) => m.user.toString() === userId);
+    if (!isMember) {
+      res.status(403).json({
+        error: requireMembership ? 'not a member of this room' : 'not a member of this private room',
+      });
+      return null;
+    }
+  }
+  return room;
+}
+
 router.use(requireAuth);
 
 router.get('/:roomId/messages', async (req, res) => {
   try {
-    const { roomId } = req.params;
+    const roomId = String(req.params.roomId);
     const { after, before, limit } = req.query;
 
     const cacheKey = `msgs:${roomId}:${req.user.id}`;
-    if (!after && !before && (!limit || parseInt(limit as string, 10) === 50)) {
-      const cached = cacheService.get(cacheKey);
+    if (!after && !before && (!limit || parseInt(String(limit), 10) === 50)) {
+      const cached = cacheService.get<unknown[]>(cacheKey);
       if (cached) {
         return res.json({ messages: cached });
       }
     }
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
 
-    if (room.type === 'private') {
-      const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-      if (!isMember) return res.status(403).json({ error: 'not a member of this private room' });
-    }
+    const room = await verifyRoomAccess(roomId, req.user.id, res);
+    if (!room) return;
 
-    const query: any = { room: roomId };
+    const query: { room: string; _id?: { $gt?: mongoose.Types.ObjectId; $lt?: mongoose.Types.ObjectId } } = {
+      room: roomId,
+    };
     if (after) {
-      if (!mongoose.Types.ObjectId.isValid(after as string)) {
+      const afterStr = String(after);
+      if (!mongoose.Types.ObjectId.isValid(afterStr)) {
         return res.status(400).json({ error: 'invalid after parameter' });
       }
-      query._id = { $gt: new mongoose.Types.ObjectId(after as string) };
+      query._id = { $gt: new mongoose.Types.ObjectId(afterStr) };
     } else if (before) {
-      if (!mongoose.Types.ObjectId.isValid(before as string)) {
+      const beforeStr = String(before);
+      if (!mongoose.Types.ObjectId.isValid(beforeStr)) {
         return res.status(400).json({ error: 'invalid before parameter' });
       }
-      query._id = { $lt: new mongoose.Types.ObjectId(before as string) };
+      query._id = { $lt: new mongoose.Types.ObjectId(beforeStr) };
     }
 
-    const cap = Math.min(parseInt(limit as string, 10) || 50, 500);
-    let messages;
-    if (after) {
-      // Polling new messages: return chronologically ascending
-      messages = await Message.find(query)
-        .populate('sender', 'username profileImage')
-        .sort({ _id: 1 })
-        .limit(cap);
-    } else {
-      // Initial load or loading older: fetch newest first, then reverse for chronological order
-      messages = await Message.find(query)
-        .populate('sender', 'username profileImage')
-        .sort({ _id: -1 })
-        .limit(cap);
+    const cap = Math.min(parseInt(String(limit || ''), 10) || 50, 500);
+    let messages = await Message.find(query)
+      .populate('sender', 'username profileImage')
+      .sort({ _id: after ? 1 : -1 })
+      .limit(cap);
+    if (!after) {
       messages = messages.reverse();
     }
 
-    const filtered = messages.filter((m) => {
-      if (m.deletedFor && m.deletedFor.some((id) => id.toString() === req.user.id)) {
-        return false;
-      }
-      return true;
-    });
+    const filtered = messages.filter(
+      (m) => !(m.deletedFor || []).some((id) => id.toString() === req.user.id),
+    );
 
     const replyToIds = filtered.filter((m) => m.replyTo).map((m) => m.replyTo);
-    let replyToMap: Record<string, any> = {};
+    const replyToMap: Record<string, ReplyToSummary> = {};
     if (replyToIds.length > 0) {
-      const replyToMsgs = await Message.find({ _id: { $in: replyToIds } }).populate('sender', 'username').lean();
+      const replyToMsgs = await Message.find({ _id: { $in: replyToIds } })
+        .populate<{ sender: PopulatedSender | null }>('sender', 'username')
+        .lean();
       for (const rm of replyToMsgs) {
         replyToMap[rm._id.toString()] = {
           id: rm._id.toString(),
-          senderUsername: (rm.sender as any)?.username || 'unknown',
+          senderUsername: rm.sender?.username || 'unknown',
           text: rm.text ? rm.text.substring(0, 100) : '',
         };
       }
@@ -97,10 +141,10 @@ router.get('/:roomId/messages', async (req, res) => {
 
     const clientMsgs = filtered.map((m) => ({
       ...m.toClient(),
-      replyToData: m.replyTo ? (replyToMap[m.replyTo.toString()] || null) : null,
+      replyToData: m.replyTo ? replyToMap[m.replyTo.toString()] || null : null,
     }));
 
-    if (!after && !before && (!limit || parseInt(limit as string, 10) === 50)) {
+    if (!after && !before && (!limit || parseInt(String(limit), 10) === 50)) {
       cacheService.set(cacheKey, clientMsgs, 60);
     }
 
@@ -108,16 +152,15 @@ router.get('/:roomId/messages', async (req, res) => {
       messages: clientMsgs,
       hasMore: filtered.length === cap,
     });
-  } catch (err: any) {
-    console.error('[messages] fetch error:', err.message);
+  } catch (err) {
+    console.error('[messages] fetch error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-// POST /api/rooms/:roomId/messages - Send a message via REST API (Full WebSocket fallback)
 router.post('/:roomId/messages', async (req, res) => {
   try {
-    const { roomId } = req.params;
+    const roomId = String(req.params.roomId);
     const {
       text = '',
       attachments = [],
@@ -160,15 +203,16 @@ router.post('/:roomId/messages', async (req, res) => {
       }
     }
 
-    if (member && member.muted) {
+    if (member?.muted) {
       return res.status(403).json({ error: 'you are muted in this room' });
     }
 
-    if (room.onlyAdminsCanMessage && member && member.role !== 'owner' && member.role !== 'moderator') {
+    const isAdmin = member?.role === 'owner' || member?.role === 'moderator';
+    if (room.onlyAdminsCanMessage && member && !isAdmin) {
       return res.status(403).json({ error: 'Only admins can send messages in this group' });
     }
 
-    if (room.slowMode > 0 && member && member.role !== 'owner' && member.role !== 'moderator') {
+    if (room.slowMode > 0 && member && !isAdmin) {
       const slowKey = `${roomId}:${req.user.id}`;
       const lastSent = slowModeMap.get(slowKey);
       const now = Date.now();
@@ -190,13 +234,13 @@ router.post('/:roomId/messages', async (req, res) => {
           User.findById(partnerId),
         ]);
         const toUserBlockedFrom = (recipientUser?.privacySettings?.blockedUsers || []).some(
-          (id: any) => id.toString() === req.user.id
+          (id) => id.toString() === req.user.id,
         );
         if (toUserBlockedFrom) {
           return res.status(403).json({ error: 'You cannot message this user' });
         }
         const fromUserBlockedTo = (senderUser?.privacySettings?.blockedUsers || []).some(
-          (id: any) => id.toString() === partnerId
+          (id) => id.toString() === partnerId,
         );
         if (fromUserBlockedTo) {
           return res.status(400).json({ error: 'You have blocked this user. Unblock to send a message.' });
@@ -215,36 +259,15 @@ router.post('/:roomId/messages', async (req, res) => {
     }
 
     if (clientMsgId) {
-      const existing = await Message.findOne({ clientMsgId }).populate('sender', 'username profileImage').lean();
-      if (existing) {
-        const payload = {
-          ...existing,
-          id: (existing as any)._id.toString(),
-          roomId: (existing as any).room.toString(),
-          senderId: (existing as any).sender?._id?.toString() || (existing as any).sender.toString(),
-          sender: {
-            id: (existing as any).sender?._id?.toString() || req.user.id,
-            username: (existing as any).sender?.username || req.user.username,
-          },
-          senderUsername: (existing as any).sender?.username || req.user.username,
-        };
-        return res.json({ ok: true, message: payload });
+      const existingPayload = await findExistingByClientMsgId(String(clientMsgId), req.user);
+      if (existingPayload) {
+        return res.json({ ok: true, message: existingPayload });
       }
     }
 
-    // Resolve @mentions
-    const mentionedUsernames = parseMentions(trimmedText);
-    const mentionIds = await resolveMentionIds(mentionedUsernames, req.user.id);
-
-    // Calculate disappearing message expiration
-    let expiresAt: Date | null = null;
-    if (room.disappearingTimer === '24h') {
-      expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    } else if (room.disappearingTimer === '7d') {
-      expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    } else if (room.disappearingTimer === '90d') {
-      expiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
-    }
+    const mentionIds = await resolveMentionIds(parseMentions(trimmedText), req.user.id);
+    const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
+    const expiresAt = timerMs ? new Date(Date.now() + timerMs) : null;
 
     const msg = await Message.create({
       room: roomId,
@@ -274,10 +297,8 @@ router.post('/:roomId/messages', async (req, res) => {
       replyTo: msg.replyTo ? msg.replyTo.toString() : null,
     };
 
-    // Invalidate room cache
     cacheService.delete(`msgs:${roomId}:*`);
 
-    // Broadcast via Socket.IO if attached
     const io = getIO();
     if (io) {
       io.to(roomId).emit('message:new', { roomId, message: payload });
@@ -307,7 +328,7 @@ router.post('/:roomId/messages', async (req, res) => {
             link: '/chat',
             roomId,
             messageId: msg._id,
-          }).catch((e) => console.error('[notification] error:', e.message));
+          }).catch((e) => console.error('[notification] error:', getErrorMessage(e)));
         }
       }
 
@@ -328,38 +349,29 @@ router.post('/:roomId/messages', async (req, res) => {
           link: '/chat',
           roomId,
           messageId: msg._id,
-        }).catch((e) => console.error('[mention notification] error:', e.message));
+        }).catch((e) => console.error('[mention notification] error:', getErrorMessage(e)));
       }
     }
 
     res.status(201).json({ ok: true, message: payload });
-  } catch (err: any) {
-    if (err.code === 11000 && req.body?.clientMsgId) {
-      const existing = await Message.findOne({ clientMsgId: req.body.clientMsgId }).populate('sender', 'username profileImage').lean();
-      if (existing) {
-        const payload = {
-          ...existing,
-          id: (existing as any)._id.toString(),
-          roomId: (existing as any).room.toString(),
-          senderId: (existing as any).sender?._id?.toString() || (existing as any).sender.toString(),
-          sender: {
-            id: (existing as any).sender?._id?.toString() || req.user.id,
-            username: (existing as any).sender?.username || req.user.username,
-          },
-          senderUsername: (existing as any).sender?.username || req.user.username,
-        };
-        return res.json({ ok: true, message: payload });
+  } catch (err) {
+    const mongoErr = err as { code?: number };
+    if (mongoErr.code === 11000 && req.body?.clientMsgId) {
+      const existingPayload = await findExistingByClientMsgId(String(req.body.clientMsgId), req.user);
+      if (existingPayload) {
+        return res.json({ ok: true, message: existingPayload });
       }
     }
-    console.error('[messages] post error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
+    const message = getErrorMessage(err);
+    console.error('[messages] post error:', message);
+    res.status(500).json({ error: message });
   }
 });
 
-// PUT & PATCH /api/rooms/:roomId/messages/:messageId - Edit a message via REST API
-const handleMessageEdit = async (req: any, res: any) => {
+async function handleMessageEdit(req: Request, res: Response) {
   try {
-    const { roomId, messageId } = req.params;
+    const roomId = String(req.params.roomId);
+    const messageId = String(req.params.messageId);
     const { text } = req.body || {};
     const trimmed = typeof text === 'string' ? text.trim() : '';
 
@@ -393,103 +405,64 @@ const handleMessageEdit = async (req: any, res: any) => {
       editedAt: message.editedAt,
     };
 
-    const io = getIO();
-    if (io) {
-      io.to(roomId).emit('message:edited', payload);
-    }
-
+    getIO()?.to(roomId).emit('message:edited', payload);
     res.json({ ok: true, message: payload });
-  } catch (err: any) {
-    console.error('[messages] edit error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
+  } catch (err) {
+    const message = getErrorMessage(err);
+    console.error('[messages] edit error:', message);
+    res.status(500).json({ error: message });
   }
-};
+}
 
 router.put('/:roomId/messages/:messageId', handleMessageEdit);
 router.patch('/:roomId/messages/:messageId', handleMessageEdit);
 
-// DELETE /api/rooms/:roomId/messages/:messageId/me - Delete message for current user only
-router.delete('/:roomId/messages/:messageId/me', async (req, res) => {
+async function handleDeleteForMe(req: Request, res: Response) {
   try {
-    const { roomId, messageId } = req.params;
+    const roomId = String(req.params.roomId);
+    const messageId = String(req.params.messageId);
 
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-    if (!isMember) return res.status(403).json({ error: 'not a member of this room' });
+    const room = await verifyRoomAccess(roomId, req.user.id, res, true);
+    if (!room) return;
 
     const message = await Message.findOne({ _id: messageId, room: roomId });
     if (!message) return res.status(404).json({ error: 'message not found' });
 
     if (!message.deletedFor.some((id) => id.toString() === req.user.id)) {
-      message.deletedFor.push(req.user.id);
+      message.deletedFor.push(new mongoose.Types.ObjectId(req.user.id));
       await message.save();
     }
 
-    const io = getIO();
-    if (io) {
-      io.to(`user:${req.user.id}`).emit('message:deleted-for-me', { roomId, messageId });
-    }
-
+    getIO()?.to(`user:${req.user.id}`).emit('message:deleted-for-me', { roomId, messageId });
     res.json({ ok: true, messageId });
-  } catch (err: any) {
-    console.error('[messages] delete-for-me error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
+  } catch (err) {
+    const message = getErrorMessage(err);
+    console.error('[messages] delete-for-me error:', message);
+    res.status(500).json({ error: message });
   }
-});
+}
 
-// POST /api/rooms/:roomId/messages/:messageId/delete-for-me (alias)
-router.post('/:roomId/messages/:messageId/delete-for-me', async (req, res) => {
-  try {
-    const { roomId, messageId } = req.params;
+router.delete('/:roomId/messages/:messageId/me', handleDeleteForMe);
+router.post('/:roomId/messages/:messageId/delete-for-me', handleDeleteForMe);
 
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-    if (!isMember) return res.status(403).json({ error: 'not a member of this room' });
-
-    const message = await Message.findOne({ _id: messageId, room: roomId });
-    if (!message) return res.status(404).json({ error: 'message not found' });
-
-    if (!message.deletedFor.some((id) => id.toString() === req.user.id)) {
-      message.deletedFor.push(req.user.id);
-      await message.save();
-    }
-
-    const io = getIO();
-    if (io) {
-      io.to(`user:${req.user.id}`).emit('message:deleted-for-me', { roomId, messageId });
-    }
-
-    res.json({ ok: true, messageId });
-  } catch (err: any) {
-    console.error('[messages] delete-for-me error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
-  }
-});
-
-// POST /api/rooms/:roomId/messages/:messageId/react - Toggle emoji reaction via REST API
 router.post('/:roomId/messages/:messageId/react', async (req, res) => {
   try {
-    const { roomId, messageId } = req.params;
+    const roomId = String(req.params.roomId);
+    const messageId = String(req.params.messageId);
     const { emoji } = req.body || {};
 
     if (!emoji || typeof emoji !== 'string' || !emoji.trim()) {
       return res.status(400).json({ error: 'Emoji required' });
     }
 
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-    if (!isMember) return res.status(403).json({ error: 'not a member of this room' });
+    const room = await verifyRoomAccess(roomId, req.user.id, res, true);
+    if (!room) return;
 
     let message = await Message.findOne({ _id: messageId, room: roomId });
     if (!message) return res.status(404).json({ error: 'message not found' });
 
     const cleanEmoji = emoji.trim();
+    const userObjectId = new mongoose.Types.ObjectId(req.user.id);
     let isAdded = false;
     let saved = false;
     let attempts = 0;
@@ -505,21 +478,21 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
           if (userIdx >= 0) {
             reaction.users.splice(userIdx, 1);
             if (reaction.users.length === 0) {
-              message.reactions = message.reactions.filter((r) => r.emoji !== cleanEmoji) as any;
+              message.reactions.pull({ emoji: cleanEmoji });
             }
           } else {
-            reaction.users.push(req.user.id);
+            reaction.users.push(userObjectId);
             isAdded = true;
           }
         } else {
-          message.reactions.push({ emoji: cleanEmoji, users: [req.user.id] });
+          message.reactions.push({ emoji: cleanEmoji, users: [userObjectId] });
           isAdded = true;
         }
 
         await message.save();
         saved = true;
-      } catch (saveErr: any) {
-        if (saveErr.name === 'VersionError' && attempts < 3) {
+      } catch (saveErr) {
+        if ((saveErr as { name?: string }).name === 'VersionError' && attempts < 3) {
           const refreshed = await Message.findOne({ _id: messageId, room: roomId });
           if (refreshed) {
             message = refreshed;
@@ -537,10 +510,7 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
       users: r.users.map((u) => u.toString()),
     }));
 
-    const io = getIO();
-    if (io) {
-      io.to(roomId).emit('message:reaction', { roomId, messageId, reactions: formattedReactions });
-    }
+    getIO()?.to(roomId).emit('message:reaction', { roomId, messageId, reactions: formattedReactions });
 
     if (isAdded && message.sender.toString() !== req.user.id) {
       createNotification({
@@ -552,28 +522,22 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
         link: '/chat',
         roomId,
         messageId: message._id.toString(),
-      }).catch((e) => console.error('[reaction notification] error:', e.message));
+      }).catch((e) => console.error('[reaction notification] error:', getErrorMessage(e)));
     }
 
     res.json({ ok: true, reactions: formattedReactions });
-  } catch (err: any) {
-    console.error('[messages] react error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
+  } catch (err) {
+    const message = getErrorMessage(err);
+    console.error('[messages] react error:', message);
+    res.status(500).json({ error: message });
   }
 });
 
-// GET /api/rooms/:roomId/pinned - Get all pinned messages in a room
 router.get('/:roomId/pinned', async (req, res) => {
   try {
-    const { roomId } = req.params;
-
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    if (room.type === 'private') {
-      const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-      if (!isMember) return res.status(403).json({ error: 'not a member of this private room' });
-    }
+    const roomId = String(req.params.roomId);
+    const room = await verifyRoomAccess(roomId, req.user.id, res);
+    if (!room) return;
 
     const pinnedIds = (room.pinnedMessages || []).filter(Boolean);
     if (pinnedIds.length === 0) {
@@ -589,7 +553,7 @@ router.get('/:roomId/pinned', async (req, res) => {
       .sort({ createdAt: -1 });
 
     const filtered = messages.filter(
-      (m) => !(m.deletedFor || []).some((id) => id.toString() === req.user.id)
+      (m) => !(m.deletedFor || []).some((id) => id.toString() === req.user.id),
     );
 
     const formatted = filtered.map((m) => m.toClient());
@@ -598,22 +562,20 @@ router.get('/:roomId/pinned', async (req, res) => {
       pinnedMessages: formatted,
       messages: formatted,
     });
-  } catch (err: any) {
-    console.error('[messages] pinned fetch error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
+  } catch (err) {
+    const message = getErrorMessage(err);
+    console.error('[messages] pinned fetch error:', message);
+    res.status(500).json({ error: message });
   }
 });
 
-// POST /api/rooms/:roomId/messages/:messageId/pin - Pin a message via REST API
 router.post('/:roomId/messages/:messageId/pin', async (req, res) => {
   try {
-    const { roomId, messageId } = req.params;
+    const roomId = String(req.params.roomId);
+    const messageId = String(req.params.messageId);
 
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-    if (!isMember) return res.status(403).json({ error: 'not a member of this room' });
+    const room = await verifyRoomAccess(roomId, req.user.id, res, true);
+    if (!room) return;
 
     const message = await Message.findOne({ _id: messageId, room: roomId });
     if (!message) return res.status(404).json({ error: 'message not found' });
@@ -625,28 +587,23 @@ router.post('/:roomId/messages/:messageId/pin', async (req, res) => {
     }
 
     const pinnedIds = room.pinnedMessages.map((p) => p.toString());
-    const io = getIO();
-    if (io) {
-      io.to(roomId).emit('message:pinned', { roomId, messageId, pinnedMessages: pinnedIds });
-    }
+    getIO()?.to(roomId).emit('message:pinned', { roomId, messageId, pinnedMessages: pinnedIds });
 
     res.json({ ok: true, pinnedMessages: pinnedIds });
-  } catch (err: any) {
-    console.error('[messages] pin error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
+  } catch (err) {
+    const message = getErrorMessage(err);
+    console.error('[messages] pin error:', message);
+    res.status(500).json({ error: message });
   }
 });
 
-// DELETE /api/rooms/:roomId/messages/:messageId/pin - Unpin a message via REST API
-router.delete('/:roomId/messages/:messageId/pin', async (req, res) => {
+async function handleUnpinMessage(req: Request, res: Response) {
   try {
-    const { roomId, messageId } = req.params;
+    const roomId = String(req.params.roomId);
+    const messageId = String(req.params.messageId);
 
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-    if (!isMember) return res.status(403).json({ error: 'not a member of this room' });
+    const room = await verifyRoomAccess(roomId, req.user.id, res, true);
+    if (!room) return;
 
     if (room.pinnedMessages) {
       room.pinnedMessages = room.pinnedMessages.filter((p) => p.toString() !== messageId);
@@ -654,66 +611,31 @@ router.delete('/:roomId/messages/:messageId/pin', async (req, res) => {
     }
 
     const pinnedIds = (room.pinnedMessages || []).map((p) => p.toString());
-    const io = getIO();
-    if (io) {
-      io.to(roomId).emit('message:unpinned', { roomId, messageId, pinnedMessages: pinnedIds });
-    }
+    getIO()?.to(roomId).emit('message:unpinned', { roomId, messageId, pinnedMessages: pinnedIds });
 
     res.json({ ok: true, pinnedMessages: pinnedIds });
-  } catch (err: any) {
-    console.error('[messages] unpin error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
+  } catch (err) {
+    const message = getErrorMessage(err);
+    console.error('[messages] unpin error:', message);
+    res.status(500).json({ error: message });
   }
-});
+}
 
-// POST /api/rooms/:roomId/messages/:messageId/unpin (alias)
-router.post('/:roomId/messages/:messageId/unpin', async (req, res) => {
-  try {
-    const { roomId, messageId } = req.params;
+router.delete('/:roomId/messages/:messageId/pin', handleUnpinMessage);
+router.post('/:roomId/messages/:messageId/unpin', handleUnpinMessage);
 
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
-
-    const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-    if (!isMember) return res.status(403).json({ error: 'not a member of this room' });
-
-    if (room.pinnedMessages) {
-      room.pinnedMessages = room.pinnedMessages.filter((p) => p.toString() !== messageId);
-      await room.save();
-    }
-
-    const pinnedIds = (room.pinnedMessages || []).map((p) => p.toString());
-    const io = getIO();
-    if (io) {
-      io.to(roomId).emit('message:unpinned', { roomId, messageId, pinnedMessages: pinnedIds });
-    }
-
-    res.json({ ok: true, pinnedMessages: pinnedIds });
-  } catch (err: any) {
-    console.error('[messages] unpin error:', err.message);
-    res.status(500).json({ error: err.message || 'Internal server error' });
-  }
-});
-
-// GET /api/rooms/:roomId/messages/search?q=query - Search messages within a room
 router.get('/:roomId/messages/search', async (req, res) => {
   try {
-    const { roomId } = req.params;
-    const q = (req.query.q as string)?.trim();
+    const roomId = String(req.params.roomId);
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!q) return res.json({ messages: [] });
 
-    const room = await Room.findById(roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
+    const room = await verifyRoomAccess(roomId, req.user.id, res);
+    if (!room) return;
 
-    if (room.type === 'private') {
-      const isMember = room.members.some((m) => m.user.toString() === req.user.id);
-      if (!isMember) return res.status(403).json({ error: 'not a member of this private room' });
-    }
-
-    const reg = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     const messages = await Message.find({
       room: roomId,
-      text: reg,
+      text: new RegExp(escapeRegex(q), 'i'),
       deleted: false,
     })
       .populate('sender', 'username profileImage')
@@ -721,21 +643,20 @@ router.get('/:roomId/messages/search', async (req, res) => {
       .limit(30);
 
     const filtered = messages.filter(
-      (m) => !(m.deletedFor || []).some((id) => id.toString() === req.user.id)
+      (m) => !(m.deletedFor || []).some((id) => id.toString() === req.user.id),
     );
 
     res.json({
-      messages: filtered.map((m) => ({
-        ...m.toClient(),
-        sender: {
-          id: (m.sender as any)?._id?.toString() || (m.sender as any)?.toString(),
-          username: (m.sender as any)?.username || 'User',
-          profileImage: (m.sender as any)?.profileImage || '',
-        },
-      })),
+      messages: filtered.map((m) => {
+        const client = m.toClient();
+        return {
+          ...client,
+          sender: client.sender || { id: client.senderId, username: 'User', profileImage: '' },
+        };
+      }),
     });
   } catch (err) {
-    console.error('[messages] search error:', err.message);
+    console.error('[messages] search error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -746,66 +667,61 @@ router.post('/backfill', requireAuth, async (req, res) => {
     if (!Array.isArray(rooms) || rooms.length === 0) {
       return res.status(400).json({ error: 'rooms array required' });
     }
-    const capped = rooms.slice(0, 20);
-    const results = await backfillMessages(req.user.id, capped);
+    const results = await backfillMessages(req.user.id, rooms.slice(0, 20));
     res.json({ backfill: results });
   } catch (err) {
-    console.error('[messages] backfill error:', err.message);
+    console.error('[messages] backfill error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 export default router;
 
-export async function backfillMessages(userId, rooms) {
-  const results = {};
-  const validRooms = rooms.filter((r) => {
-    if (!r.roomId || !r.after) return false;
-    try {
-      new mongoose.Types.ObjectId(r.roomId);
-      new mongoose.Types.ObjectId(r.after);
-      return true;
-    } catch {
-      return false;
-    }
-  });
+export async function backfillMessages(
+  userId: string,
+  rooms: Array<{ roomId?: string; after?: string }>,
+) {
+  const results: Record<string, unknown[]> = {};
+  const validRooms = rooms.filter(
+    (r): r is { roomId: string; after: string } =>
+      Boolean(
+        r.roomId &&
+          r.after &&
+          mongoose.Types.ObjectId.isValid(r.roomId) &&
+          mongoose.Types.ObjectId.isValid(r.after),
+      ),
+  );
 
   if (validRooms.length === 0) return results;
 
-  const roomIds = validRooms.map((r) => {
-    try { return new mongoose.Types.ObjectId(r.roomId); } catch { return null; }
-  }).filter(Boolean);
-
+  const roomIds = validRooms.map((r) => new mongoose.Types.ObjectId(r.roomId));
   const roomDocs = await Room.find({ _id: { $in: roomIds } }).lean();
 
-  const accessibleIds = new Set();
+  const accessibleIds = new Set<string>();
   for (const doc of roomDocs) {
-    if (doc.type === 'private') {
-      const isMember = doc.members.some((m) => m.user.toString() === userId);
-      if (!isMember) continue;
+    if (doc.type === 'private' && !doc.members.some((m) => m.user.toString() === userId)) {
+      continue;
     }
     accessibleIds.add(doc._id.toString());
   }
 
   const queries = validRooms
-    .filter((r) => accessibleIds.has(r.roomId.toString()))
+    .filter((r) => accessibleIds.has(r.roomId))
     .map(async (r) => {
       try {
-        const afterObjId = new mongoose.Types.ObjectId(r.after);
-        const roomIdObj = new mongoose.Types.ObjectId(r.roomId);
         const messages = await Message.find({
-          room: roomIdObj,
-          _id: { $gt: afterObjId },
+          room: new mongoose.Types.ObjectId(r.roomId),
+          _id: { $gt: new mongoose.Types.ObjectId(r.after) },
         })
           .sort({ _id: 1 })
           .limit(100)
           .lean();
 
         const filtered = messages.filter(
-          (m) => !(m.deletedFor || []).some((id) => id.toString() === userId.toString())
+          (m) => !(m.deletedFor || []).some((id) => id.toString() === userId),
         );
 
-        results[r.roomId.toString()] = filtered.map((m) => ({
+        results[r.roomId] = filtered.map((m) => ({
           id: m._id.toString(),
           roomId: m.room.toString(),
           senderId: m.sender.toString(),
@@ -813,7 +729,7 @@ export async function backfillMessages(userId, rooms) {
           text: m.text,
           parentMessage: m.parentMessage ? m.parentMessage.toString() : null,
           replyTo: m.replyTo ? m.replyTo.toString() : null,
-          deletedFor: (m.deletedFor || []).map(id => id.toString()),
+          deletedFor: (m.deletedFor || []).map((id) => id.toString()),
           deleted: m.deleted,
           reported: m.reported,
           reactions: (m.reactions || []).map((rx) => ({
@@ -823,7 +739,7 @@ export async function backfillMessages(userId, rooms) {
           createdAt: m.createdAt,
         }));
       } catch {
-        results[r.roomId.toString()] = [];
+        results[r.roomId] = [];
       }
     });
 
