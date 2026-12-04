@@ -401,6 +401,7 @@ export default function MessageList({
               </div>
             )}
             <div
+              id={`msg-${m.id}`}
               className={`msg ${mine ? 'me' : ''} ${m.deleted ? 'deleted' : ''}`}
               onContextMenu={!m.deleted ? (e) => openContextMenu(e, m) : undefined}
             >

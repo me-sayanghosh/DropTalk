@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import type { Socket } from 'socket.io-client';
 import { useRouter } from 'next/navigation';
 import { MessageSquare, Lock } from 'lucide-react';
@@ -256,6 +256,33 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
     setLightboxIndex(initialIndex);
     setIsLightboxOpen(true);
   };
+
+  const handleCloseStatusViewer = useCallback(() => {
+    setShowStatusViewer(false);
+    setActiveStoryIndex(null);
+  }, []);
+
+  const handleRecordStatusView = useCallback((statusId: string) => {
+    api.post(`/status/${statusId}/view`).catch(() => {});
+  }, []);
+
+  const handleReplyToStatus = useCallback(async (partnerId: string, text: string) => {
+    if (!partnerId || !text.trim()) return;
+    try {
+      const existingDM = conversations.find((c) => getEntityId(c.partner) === partnerId);
+      if (existingDM) {
+        await api.post(`/dm/${getEntityId(existingDM)}/messages`, { text });
+        onSelectDM(existingDM);
+        return;
+      }
+      const res = await api.post('/dm/send', { toUserId: partnerId, text });
+      if (res.data?.room) {
+        onSelectDM(res.data.room);
+      }
+    } catch (err: unknown) {
+      showToast(getErrorText(err, 'Failed to reply to status'), 'error');
+    }
+  }, [conversations, onSelectDM, showToast]);
 
   const filteredMessages = useMemo(() => {
     if (!chatSearchTerm.trim()) return messages;
@@ -594,16 +621,9 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
               statuses={statusStories}
               initialIndex={activeStoryIndex}
               currentUserId={myId}
-              onClose={() => {
-                setShowStatusViewer(false);
-                setActiveStoryIndex(null);
-              }}
-              onRecordView={(statusId) => {
-                api.post(`/status/${statusId}/view`).catch(() => {});
-              }}
-              onReplyToStatus={(_partnerId, text) => {
-                onSendMessage(text);
-              }}
+              onClose={handleCloseStatusViewer}
+              onRecordView={handleRecordStatusView}
+              onReplyToStatus={handleReplyToStatus}
               onDeleteStatus={async (statusId) => {
                 try {
                   await api.delete(`/status/${statusId}`);

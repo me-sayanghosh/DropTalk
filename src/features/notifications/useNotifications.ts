@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import type { Socket } from 'socket.io-client';
 import { api } from '../../shared/utils/api';
 import { getSocket, onSocketChange } from '../../shared/utils/socket';
@@ -9,6 +9,10 @@ import type { User, NotificationItem } from '../../types';
 export function useNotifications(user?: User | null) {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
+  const notificationsRef = useRef<NotificationItem[]>(notifications);
+  useEffect(() => {
+    notificationsRef.current = notifications;
+  }, [notifications]);
   const [activeSocket, setActiveSocket] = useState<Socket | null>(() => getSocket());
   const { showToast } = useToast();
 
@@ -97,13 +101,11 @@ export function useNotifications(user?: User | null) {
     async (roomId?: string) => {
       if (!roomId || !user) return;
       try {
-        setNotifications((prev) => {
-          const removedUnread = prev.filter((n) => n.roomId === roomId && !n.read).length;
-          if (removedUnread > 0) {
-            setUnreadCount((count) => Math.max(0, count - removedUnread));
-          }
-          return prev.filter((n) => n.roomId !== roomId);
-        });
+        const removedUnread = notificationsRef.current.filter((n) => n.roomId === roomId && !n.read).length;
+        setNotifications((prev) => prev.filter((n) => n.roomId !== roomId));
+        if (removedUnread > 0) {
+          setUnreadCount((count) => Math.max(0, count - removedUnread));
+        }
         await api.delete(`/notifications/room/${roomId}`);
       } catch (err) {
         console.warn('Failed to remove room notifications:', err);
@@ -116,13 +118,11 @@ export function useNotifications(user?: User | null) {
     async (id: string) => {
       if (!id || !user) return;
       try {
-        setNotifications((prev) => {
-          const target = prev.find((n) => n.id === id);
-          if (target && !target.read) {
-            setUnreadCount((count) => Math.max(0, count - 1));
-          }
-          return prev.filter((n) => n.id !== id);
-        });
+        const target = notificationsRef.current.find((n) => n.id === id);
+        setNotifications((prev) => prev.filter((n) => n.id !== id));
+        if (target && !target.read) {
+          setUnreadCount((count) => Math.max(0, count - 1));
+        }
         await api.delete(`/notifications/${id}`);
       } catch (err) {
         console.warn('Failed to delete notification:', err);
