@@ -253,6 +253,7 @@ export interface StatusStory {
   mediaType: 'image' | 'video';
   caption?: string;
   viewers?: StatusViewer[];
+  viewersCount?: number;
   expiresAt: string;
   createdAt: string;
 }

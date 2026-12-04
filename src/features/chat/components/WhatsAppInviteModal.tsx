@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link2, Copy, RefreshCw, Check } from 'lucide-react';
 import { api } from '../../../shared/utils/api';
 
@@ -22,11 +22,38 @@ export const WhatsAppInviteModal: React.FC<WhatsAppInviteModalProps> = ({
   const [revoking, setRevoking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const inviteUrl = typeof window !== 'undefined'
-    ? `${window.location.origin}/invite/${inviteCode}`
-    : `/invite/${inviteCode}`;
+  useEffect(() => {
+    setInviteCode(initialCode);
+  }, [initialCode]);
+
+  useEffect(() => {
+    if (inviteCode || !roomId) return;
+    let active = true;
+    api
+      .post(`/rooms/${roomId}/invite-code`, { regenerate: false })
+      .then((res) => {
+        if (active && res.data?.inviteCode) {
+          setInviteCode(res.data.inviteCode);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        const apiErr = err as { response?: { data?: { error?: string } } };
+        setError(apiErr.response?.data?.error || 'Only group admins can view invite links');
+      });
+    return () => {
+      active = false;
+    };
+  }, [roomId, inviteCode]);
+
+  const inviteUrl = inviteCode
+    ? (typeof window !== 'undefined'
+        ? `${window.location.origin}/invite/${inviteCode}`
+        : `/invite/${inviteCode}`)
+    : '';
 
   const handleCopy = async () => {
+    if (!inviteUrl) return;
     try {
       await navigator.clipboard.writeText(inviteUrl);
       setCopied(true);

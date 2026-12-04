@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import type { Socket } from 'socket.io-client';
 import { useRouter } from 'next/navigation';
 import { MessageSquare, Lock } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -29,6 +30,7 @@ import WhatsAppStatusModal from './WhatsAppStatusModal';
 import { formatDateSeparator } from '../../../shared/utils/dateUtils';
 import { api } from '../../../shared/utils/api';
 import { getSocket } from '../../../shared/utils';
+import { onSocketChange } from '../../../shared/utils/socket';
 import { useToast } from '../../../shared/context/ToastContext';
 import {
   buildChatItems,
@@ -126,6 +128,37 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
   const [lightboxIndex, setLightboxIndex] = useState(0);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
 
+  const [roomOverrides, setRoomOverrides] = useState<
+    Record<string, { disappearingTimer?: Room['disappearingTimer']; onlyAdminsCanMessage?: boolean }>
+  >({});
+  const [activeSocket, setActiveSocket] = useState<Socket | null>(() => getSocket());
+
+  useEffect(() => {
+    const unsubscribe = onSocketChange((sock) => {
+      setActiveSocket(sock);
+    });
+    setActiveSocket(getSocket());
+    return unsubscribe;
+  }, []);
+
+  const effectiveActiveRoom = useMemo(() => {
+    if (!activeRoom) return null;
+    const override = roomOverrides[activeRoom.id];
+    return override ? { ...activeRoom, ...override } : activeRoom;
+  }, [activeRoom, roomOverrides]);
+
+  const effectiveActiveDM = useMemo(() => {
+    if (!activeDM) return null;
+    const dmId = activeDM.id || activeDM._id || '';
+    const override = dmId ? roomOverrides[dmId] : undefined;
+    if (!override) return activeDM;
+    return {
+      ...activeDM,
+      ...override,
+      room: activeDM.room ? { ...activeDM.room, ...override } : activeDM.room,
+    };
+  }, [activeDM, roomOverrides]);
+
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const myId = getEntityId(currentUser);
 
@@ -160,15 +193,19 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
 
   useEffect(() => {
     fetchStatusFeed();
-    const socket = getSocket();
-    if (!socket) return;
-    socket.on('status:new', (newStatus: StatusStory) => {
-      setStatusStories((prev) => [newStatus, ...prev.filter((s) => s.id !== newStatus.id)]);
-    });
-    return () => {
-      socket.off('status:new');
-    };
   }, []);
+
+  useEffect(() => {
+    const socket = activeSocket || getSocket();
+    if (!socket) return;
+    const onStatusNew = (newStatus: StatusStory) => {
+      setStatusStories((prev) => [newStatus, ...prev.filter((s) => s.id !== newStatus.id)]);
+    };
+    socket.on('status:new', onStatusNew);
+    return () => {
+      socket.off('status:new', onStatusNew);
+    };
+  }, [activeSocket]);
 
   useEffect(() => {
     if (!messagesContainerRef.current) return;
@@ -305,14 +342,14 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
         >
           <WhatsAppHeader
             title={currentChatTitle}
-            subtitle={activeDM ? (isCurrentOnline ? 'online' : 'offline') : `${activeRoom?.members?.length || 0} participants`}
+            subtitle={effectiveActiveDM ? (isCurrentOnline ? 'online' : 'offline') : `${effectiveActiveRoom?.members?.length || 0} participants`}
             avatar={currentChatAvatar}
             isOnline={isCurrentOnline}
             isTyping={isCurrentTyping}
-            hasDisappearingTimer={(activeRoom?.disappearingTimer || 'off') !== 'off'}
+            hasDisappearingTimer={((effectiveActiveDM?.disappearingTimer || effectiveActiveRoom?.disappearingTimer) || 'off') !== 'off'}
             onBackMobile={handleBackToSidebar}
-            onVoiceCall={() => onStartCall(currentPartner?.id || null, (activeDM?.id || activeRoom?.id)!, false)}
-            onVideoCall={() => onStartCall(currentPartner?.id || null, (activeDM?.id || activeRoom?.id)!, true)}
+            onVoiceCall={() => onStartCall(getEntityId(currentPartner) || null, (effectiveActiveDM?.id || effectiveActiveRoom?.id)!, false)}
+            onVideoCall={() => onStartCall(getEntityId(currentPartner) || null, (effectiveActiveDM?.id || effectiveActiveRoom?.id)!, true)}
             onSearchClick={() => setShowInChatSearch((prev) => !prev)}
             onOpenInfo={() => setShowRightDrawer((prev) => !prev)}
           />
@@ -379,7 +416,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
             onTyping={onSendTyping}
             replyToMessage={replyMessage}
             onClearReply={() => setReplyMessage(null)}
-            disabled={activeRoom?.onlyAdminsCanMessage && !activeDM}
+            disabled={effectiveActiveRoom?.onlyAdminsCanMessage && !effectiveActiveDM}
             onUploadFile={onUploadFile}
           />
         </motion.div>
@@ -458,7 +495,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
             className="h-full shrink-0"
           >
             <ContactInfoDrawer
-              room={activeRoom || activeDM?.room}
+              room={effectiveActiveRoom || effectiveActiveDM?.room || effectiveActiveDM}
               partner={currentPartner}
               currentUserId={myId}
               onClose={() => setShowRightDrawer(false)}
@@ -482,24 +519,36 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                 }
               }}
               onLeaveRoom={() => {
-                if (activeRoom?.id) {
-                  onLeaveRoom?.(activeRoom.id);
+                if (effectiveActiveRoom?.id) {
+                  onLeaveRoom?.(effectiveActiveRoom.id);
                   setShowRightDrawer(false);
                 }
               }}
               onInviteLinkClick={() => setShowInviteModal(true)}
               onUpdateDisappearingTimer={async (timer) => {
-                const roomId = activeDM?.id || activeRoom?.id;
-                if (roomId) {
+                const roomId = effectiveActiveDM?.id || effectiveActiveRoom?.id;
+                if (!roomId) return;
+                try {
                   await api.put(`/rooms/${roomId}/disappearing-timer`, { disappearingTimer: timer });
-                  if (activeRoom) activeRoom.disappearingTimer = timer;
-                  if (activeDM?.room) activeDM.room.disappearingTimer = timer;
+                  setRoomOverrides((prev) => ({
+                    ...prev,
+                    [roomId]: { ...prev[roomId], disappearingTimer: timer },
+                  }));
+                } catch (err: unknown) {
+                  showToast(getErrorText(err, 'Failed to update disappearing messages'), 'error');
                 }
               }}
               onToggleAdminOnly={async (enabled) => {
-                if (activeRoom?.id) {
-                  await api.put(`/rooms/${activeRoom.id}/permissions`, { onlyAdminsCanMessage: enabled });
-                  activeRoom.onlyAdminsCanMessage = enabled;
+                if (!effectiveActiveRoom?.id) return;
+                const roomId = effectiveActiveRoom.id;
+                try {
+                  await api.put(`/rooms/${roomId}/permissions`, { onlyAdminsCanMessage: enabled });
+                  setRoomOverrides((prev) => ({
+                    ...prev,
+                    [roomId]: { ...prev[roomId], onlyAdminsCanMessage: enabled },
+                  }));
+                } catch (err: unknown) {
+                  showToast(getErrorText(err, 'Failed to update room permissions'), 'error');
                 }
               }}
             />
@@ -549,14 +598,20 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                 setShowStatusViewer(false);
                 setActiveStoryIndex(null);
               }}
-              onRecordView={(statusId) => api.post(`/status/${statusId}/view`)}
+              onRecordView={(statusId) => {
+                api.post(`/status/${statusId}/view`).catch(() => {});
+              }}
               onReplyToStatus={(_partnerId, text) => {
                 onSendMessage(text);
               }}
               onDeleteStatus={async (statusId) => {
-                await api.delete(`/status/${statusId}`);
-                await fetchStatusFeed();
-                setShowStatusViewer(false);
+                try {
+                  await api.delete(`/status/${statusId}`);
+                  await fetchStatusFeed();
+                  setShowStatusViewer(false);
+                } catch (err: unknown) {
+                  showToast(getErrorText(err, 'Failed to delete status'), 'error');
+                }
               }}
             />
           </motion.div>

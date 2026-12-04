@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Trash2, Eye, SendHorizontal } from 'lucide-react';
+import { getMediaUrl } from '../../../shared/utils';
 import { StatusStory } from '../../../types';
 
 interface StatusViewerModalProps {
@@ -38,7 +39,14 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
   useEffect(() => {
     setCurrentIndex(initialIndex);
     setProgress(0);
+    setConfirmDelete(false);
+    setShowViewersSheet(false);
   }, [initialIndex, isOpen]);
+
+  useEffect(() => {
+    setConfirmDelete(false);
+    setShowViewersSheet(false);
+  }, [currentIndex]);
 
   const currentStatus = statuses[currentIndex];
 
@@ -70,18 +78,17 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
     if (!isOpen || isPaused || showViewersSheet) return;
 
     const timer = setInterval(() => {
-      setProgress((prev) => {
-        const next = prev + (intervalStepMs / durationMs) * 100;
-        if (next >= 100) {
-          handleNext();
-          return 0;
-        }
-        return next;
-      });
+      setProgress((prev) => Math.min(100, prev + (intervalStepMs / durationMs) * 100));
     }, intervalStepMs);
 
     return () => clearInterval(timer);
-  }, [isOpen, isPaused, showViewersSheet, handleNext]);
+  }, [isOpen, isPaused, showViewersSheet]);
+
+  useEffect(() => {
+    if (isOpen && progress >= 100) {
+      handleNext();
+    }
+  }, [isOpen, progress, handleNext]);
 
   // Keyboard navigation
   useEffect(() => {
@@ -204,14 +211,14 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
         {/* Media content */}
         {currentStatus.mediaType === 'video' ? (
           <video
-            src={currentStatus.mediaUrl}
+            src={getMediaUrl(currentStatus.mediaUrl)}
             autoPlay
             playsInline
             className="max-h-[85vh] max-w-[90vw] object-contain rounded"
           />
         ) : (
           <img
-            src={currentStatus.mediaUrl}
+            src={getMediaUrl(currentStatus.mediaUrl)}
             alt="Status"
             className="max-h-[85vh] max-w-[90vw] object-contain rounded shadow-2xl"
           />
@@ -242,7 +249,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
             className="flex items-center gap-1.5 text-xs text-white/90 bg-white/10 hover:bg-white/20 px-4 py-1.5 rounded-full"
           >
             <Eye size={14} />
-            <span>{currentStatus.viewers?.length || 0} views</span>
+            <span>{currentStatus.viewersCount ?? currentStatus.viewers?.length ?? 0} views</span>
           </button>
         ) : (
           /* Reply input for other users' statuses */
@@ -277,7 +284,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
         >
           <div className="flex items-center justify-between pb-3 border-b border-[var(--wa-border)]">
             <span className="font-bold text-sm">
-              Viewed by {currentStatus.viewers?.length || 0}
+              Viewed by {currentStatus.viewersCount ?? currentStatus.viewers?.length ?? 0}
             </span>
             <button
               onClick={() => setShowViewersSheet(false)}

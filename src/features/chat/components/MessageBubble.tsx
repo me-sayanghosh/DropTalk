@@ -5,6 +5,7 @@ import { Reply, Forward, Trash2, X } from 'lucide-react';
 import { Message } from '../../../types';
 import MessageStatusTick from './MessageStatusTick';
 import VoiceNoteBubble from './VoiceNoteBubble';
+import { getMediaUrl } from '../../../shared/utils';
 import { formatMessageTime } from '../../../shared/utils/dateUtils';
 
 interface MessageBubbleProps {
@@ -169,7 +170,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
             {/* Voice Note View */}
             {message.isVoiceNote && message.attachments?.[0]?.url ? (
               <VoiceNoteBubble
-                audioUrl={message.attachments[0].url}
+                audioUrl={getMediaUrl(message.attachments[0].url)}
                 duration={message.voiceDuration || 0}
                 waveform={message.voiceWaveform || []}
                 senderAvatar={senderAvatar}
@@ -184,6 +185,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 {message.attachments && message.attachments.length > 0 && (
                   <div className="mb-1.5 space-y-1">
                     {message.attachments.map((att, idx) => {
+                      const fullUrl = getMediaUrl(att.url);
                       const isImg = att.fileType === 'image' || /\.(jpg|jpeg|png|webp|gif)$/i.test(att.url);
                       const isVid = att.fileType === 'video' || /\.(mp4|webm|mov)$/i.test(att.url);
 
@@ -192,10 +194,10 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                           <div
                             key={idx}
                             className="rounded overflow-hidden cursor-pointer max-w-sm max-h-72 bg-black/5"
-                            onClick={() => onMediaClick?.(att)}
+                            onClick={() => onMediaClick?.({ ...att, url: fullUrl })}
                           >
                             <img
-                              src={att.url}
+                              src={fullUrl}
                               alt={att.filename || 'Attachment'}
                               className="w-full h-auto object-cover hover:opacity-95 transition-opacity"
                               loading="lazy"
@@ -208,10 +210,26 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                         return (
                           <div
                             key={idx}
-                            className="rounded overflow-hidden cursor-pointer max-w-sm bg-black"
-                            onClick={() => onMediaClick?.(att)}
+                            className="rounded overflow-hidden max-w-sm bg-black relative group/vid"
                           >
-                            <video src={att.url} controls className="w-full max-h-72 object-contain" />
+                            <video
+                              src={fullUrl}
+                              controls
+                              onClick={(e) => e.stopPropagation()}
+                              className="w-full max-h-72 object-contain"
+                            />
+                            {onMediaClick && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onMediaClick({ ...att, url: fullUrl });
+                                }}
+                                className="absolute top-2 right-2 px-2 py-0.5 rounded bg-black/70 text-white text-[10px] opacity-0 group-hover/vid:opacity-100 transition-opacity"
+                              >
+                                Expand
+                              </button>
+                            )}
                           </div>
                         );
                       }
@@ -220,7 +238,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       return (
                         <a
                           key={idx}
-                          href={att.url}
+                          href={fullUrl}
                           download={att.filename}
                           target="_blank"
                           rel="noopener noreferrer"

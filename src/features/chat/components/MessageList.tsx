@@ -190,7 +190,17 @@ export default function MessageList({
   useEffect(() => {
     if (messages.length > 0 && onRead) {
       const lastMsg = messages[messages.length - 1];
-      if (lastMsg.senderId !== meId && lastReadRef.current !== lastMsg.id) {
+      const lastSenderId =
+        lastMsg.senderId ||
+        (typeof lastMsg.sender === 'object' && lastMsg.sender !== null
+          ? lastMsg.sender.id || lastMsg.sender._id
+          : lastMsg.sender);
+      if (
+        lastMsg.id &&
+        !lastMsg.id.startsWith('temp-') &&
+        lastSenderId !== meId &&
+        lastReadRef.current !== lastMsg.id
+      ) {
         lastReadRef.current = lastMsg.id;
         onRead(lastMsg.id);
       }
@@ -745,16 +755,14 @@ export default function MessageList({
                   </svg>
                   Copy
                 </button>
-                {(mine || isMod) && <div className="ctx-divider" />}
-                {mine && (
-                  <button className="ctx-menu-item ctx-danger" onClick={handleDeleteForMe}>
-                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-                      <path d="M3 4h10M6 4V3a1 1 0 011-1h2a1 1 0 011 1v1M5 4v8.5a1 1 0 001 1h4a1 1 0 001-1V4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M7 7v4M9 7v4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/>
-                    </svg>
-                    Delete for me
-                  </button>
-                )}
+                <div className="ctx-divider" />
+                <button className="ctx-menu-item ctx-danger" onClick={handleDeleteForMe}>
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+                    <path d="M3 4h10M6 4V3a1 1 0 011-1h2a1 1 0 011 1v1M5 4v8.5a1 1 0 001 1h4a1 1 0 001-1V4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
+                    <path d="M7 7v4M9 7v4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/>
+                  </svg>
+                  Delete for me
+                </button>
                 {(mine || isMod) && (
                   <button className="ctx-menu-item ctx-danger" onClick={handleDeleteForEveryone}>
                     <svg width="15" height="15" viewBox="0 0 16 16" fill="none">

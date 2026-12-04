@@ -17,6 +17,15 @@ export default function ChannelSettingsModal({ room, onClose, onUpdated }: Chann
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!room) return;
+    setName(room.name || '');
+    setTopic(room.topic || '');
+    setCategory(room.category || 'General');
+    setSlowMode(room.slowMode || 0);
+    setError(null);
+  }, [room]);
+
+  useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') onClose();
     }

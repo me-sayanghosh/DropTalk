@@ -9,6 +9,12 @@ import type { Attachment, Message } from '../../../types';
 import type { ChatLocation, VoiceNoteMeta } from '../hooks/useChat';
 import type { ReplyToInfo } from './MessageList';
 
+const QUICK_COMPOSER_EMOJIS = [
+  '😀', '😂', '🥰', '😍', '🤩', '😎', '🥳', '🙏',
+  '👍', '👏', '🔥', '❤️', '💯', '🎉', '✨', '🚀',
+  '😮', '😢', '🤔', '😅', '🤝', '👀', '💬', '✅',
+];
+
 interface WhatsAppComposerProps {
   onSendMessage: (
     text: string,
@@ -101,6 +107,7 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
         }
       }
     } catch (err) {
+      showToast('Failed to upload file', 'error');
       console.error('[composer] upload failed:', err instanceof Error ? err.message : err);
     } finally {
       setIsUploading(false);
@@ -171,6 +178,7 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
         );
       }
     } catch (err) {
+      showToast('Failed to upload voice note', 'error');
       console.error('[composer] voice upload failed:', err instanceof Error ? err.message : err);
     } finally {
       setIsUploading(false);
@@ -241,6 +249,30 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
                 ✕
               </button>
             </div>
+          ))}
+        </div>
+      )}
+
+      {/* Quick Emoji Picker Popover */}
+      {showEmojiPicker && (
+        <div
+          className="absolute bottom-full left-2 mb-2 p-2.5 bg-[var(--wa-panel-bg)] border border-[var(--wa-border)] rounded-xl shadow-xl grid grid-cols-8 gap-1.5 z-40"
+          role="dialog"
+          aria-label="Emoji picker"
+        >
+          {QUICK_COMPOSER_EMOJIS.map((emoji) => (
+            <button
+              key={emoji}
+              type="button"
+              onClick={() => {
+                setText((prev) => `${prev}${emoji}`);
+                setShowEmojiPicker(false);
+                textareaRef.current?.focus();
+              }}
+              className="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-[var(--wa-panel-header)] text-lg transition-transform hover:scale-110"
+            >
+              {emoji}
+            </button>
           ))}
         </div>
       )}
@@ -328,7 +360,11 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
           <>
             {/* Emoji Trigger */}
             <button
-              onClick={() => setShowEmojiPicker((prev) => !prev)}
+              type="button"
+              onClick={() => {
+                setShowEmojiPicker((prev) => !prev);
+                setShowAttachMenu(false);
+              }}
               className="wa-icon-btn"
               title="Emoji"
             >
@@ -342,7 +378,11 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
 
             {/* Attachment Trigger */}
             <button
-              onClick={() => setShowAttachMenu((prev) => !prev)}
+              type="button"
+              onClick={() => {
+                setShowAttachMenu((prev) => !prev);
+                setShowEmojiPicker(false);
+              }}
               className="wa-icon-btn"
               title="Attach"
             >

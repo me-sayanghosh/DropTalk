@@ -31,10 +31,17 @@ export const ContactInfoDrawer: React.FC<ContactInfoDrawerProps> = ({
   onLeaveRoom,
   onInviteLinkClick,
 }) => {
-  const [activeTab, setActiveTab] = useState<'info' | 'media'>('info');
+  const getMemberUserId = (memberUser: unknown): string => {
+    if (typeof memberUser === 'string') return memberUser;
+    if (memberUser && typeof memberUser === 'object') {
+      const obj = memberUser as { id?: string; _id?: string };
+      return String(obj.id || obj._id || '');
+    }
+    return '';
+  };
 
   const isGroup = !room?.isDM && room?.type !== 'ephemeral';
-  const myMember = (room?.members || []).find((m) => m.user === currentUserId);
+  const myMember = (room?.members || []).find((m) => getMemberUserId(m.user) === currentUserId);
   const isAdmin = myMember?.role === 'owner' || myMember?.role === 'moderator';
 
   const name = isGroup ? room?.name : (partner?.name || partner?.username || 'User');
@@ -154,18 +161,21 @@ export const ContactInfoDrawer: React.FC<ContactInfoDrawerProps> = ({
               {room.members.length} Participants
             </div>
             <div className="space-y-1.5 max-h-56 overflow-y-auto">
-              {room.members.map((m, idx) => (
-                <div key={idx} className="flex items-center justify-between text-xs py-1">
-                  <span className="font-medium text-[var(--wa-text-primary)]">
-                    {m.user === currentUserId ? 'You' : `User ${m.user.slice(-4)}`}
-                  </span>
-                  {(m.role === 'owner' || m.role === 'moderator') && (
-                    <span className="text-[0.68rem] bg-[var(--wa-green-primary)]/15 text-[var(--wa-green-primary)] font-bold px-1.5 py-0.5 rounded">
-                      Group Admin
+              {room.members.map((m, idx) => {
+                const uid = getMemberUserId(m.user);
+                return (
+                  <div key={uid || idx} className="flex items-center justify-between text-xs py-1">
+                    <span className="font-medium text-[var(--wa-text-primary)]">
+                      {uid === currentUserId ? 'You' : `User ${uid.slice(-4) || idx + 1}`}
                     </span>
-                  )}
-                </div>
-              ))}
+                    {(m.role === 'owner' || m.role === 'moderator') && (
+                      <span className="text-[0.68rem] bg-[var(--wa-green-primary)]/15 text-[var(--wa-green-primary)] font-bold px-1.5 py-0.5 rounded">
+                        Group Admin
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

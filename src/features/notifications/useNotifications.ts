@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
+import type { Socket } from 'socket.io-client';
 import { api } from '../../shared/utils/api';
-import { getSocket } from '../../shared/utils/socket';
+import { getSocket, onSocketChange } from '../../shared/utils/socket';
 import { playNotificationSound, showDesktopNotification } from '../../shared/utils/webNotifications';
 import { useToast } from '../../shared/context/ToastContext';
 import type { User, NotificationItem } from '../../types';
@@ -8,7 +9,16 @@ import type { User, NotificationItem } from '../../types';
 export function useNotifications(user?: User | null) {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
+  const [activeSocket, setActiveSocket] = useState<Socket | null>(() => getSocket());
   const { showToast } = useToast();
+
+  useEffect(() => {
+    const unsubscribe = onSocketChange((sock) => {
+      setActiveSocket(sock);
+    });
+    setActiveSocket(getSocket());
+    return unsubscribe;
+  }, []);
 
   const fetchNotifications = useCallback(async () => {
     if (!user) return;
@@ -27,7 +37,7 @@ export function useNotifications(user?: User | null) {
 
   useEffect(() => {
     if (!user) return;
-    const socket = getSocket();
+    const socket = activeSocket || getSocket();
     if (!socket) return;
 
     function handleNewNotif(notif: NotificationItem) {
@@ -61,7 +71,7 @@ export function useNotifications(user?: User | null) {
     return () => {
       socket.off('notification:new', handleNewNotif);
     };
-  }, [user, showToast]);
+  }, [user, activeSocket, showToast]);
 
   const markRead = useCallback(async (id: string) => {
     try {
