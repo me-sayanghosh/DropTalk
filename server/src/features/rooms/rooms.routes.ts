@@ -6,7 +6,7 @@ import { User } from '../auth/user.model';
 import { requireAuth } from '../../shared/middleware/auth';
 import { DEFAULT_ROOMS, ROOM_TYPES } from '../../shared/utils/constants';
 import { Message } from '../messages/message.model';
-import { getIO } from '../../shared/socket/index';
+import { getIO, kickUserFromRoomSockets } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
 
@@ -399,6 +399,7 @@ router.post('/:roomId/leave', async (req, res) => {
 
     const io = getIO();
     if (io) {
+      await kickUserFromRoomSockets(io, req.params.roomId, req.user.id, false);
       io.to(req.params.roomId).emit('room:user-left', {
         roomId: req.params.roomId,
         userId: req.user.id,

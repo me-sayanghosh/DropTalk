@@ -4,7 +4,7 @@ import { requireAuth } from '../../shared/middleware/auth';
 import { requireRole, requireAtLeastRole } from '../../shared/middleware/roles';
 import { Message } from '../messages/message.model';
 import { User } from '../auth/user.model';
-import { getIO } from '../../shared/socket/index';
+import { getIO, kickUserFromRoomSockets, toPublicSocketUser } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 
@@ -48,18 +48,20 @@ async function notifyRoomKick(roomIdStr: string, userId: string, banned: boolean
   const io = getIO();
   if (!io) return;
 
-  io.to(roomIdStr).emit('room:user-kicked', { roomId: roomIdStr, userId, banned });
-  const sockets = await io.in(roomIdStr).fetchSockets();
-  for (const s of sockets) {
-    if (s.user?.id === userId) {
-      s.leave(roomIdStr);
-      s.emit('room:kicked', { roomId: roomIdStr, banned });
+  await kickUserFromRoomSockets(io, roomIdStr, userId, banned);
+  const remaining = await io.in(roomIdStr).fetchSockets();
+  const seen = new Set<string>();
+  const online: NonNullable<ReturnType<typeof toPublicSocketUser>>[] = [];
+  for (const s of remaining) {
+    const pub = toPublicSocketUser(s.user);
+    if (pub && !seen.has(pub.id)) {
+      seen.add(pub.id);
+      online.push(pub);
     }
   }
-  const remaining = await io.in(roomIdStr).fetchSockets();
   io.to(roomIdStr).emit('room:online', {
     roomId: roomIdStr,
-    online: remaining.map((s) => s.user),
+    online,
   });
 }
 

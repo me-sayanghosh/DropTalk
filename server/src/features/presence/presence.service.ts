@@ -1,6 +1,7 @@
 import redis from '../../shared/config/redis';
 import { PRESENCE } from '../../shared/utils/constants';
-import { getIO } from '../../shared/socket/index';
+import { emitFilteredPresenceUpdate, getIO, isUserOnlineHidden } from '../../shared/socket/index';
+import { User } from '../auth/user.model';
 
 const PRESENCE_KEY = 'presence';
 const ONLINE_SET = 'presence:online';
@@ -82,7 +83,10 @@ export async function reconcilePresence() {
 
   for (const userId of onlineIds) {
     const connCount = await redis.get(`${CONN_COUNT_KEY}:${userId}`);
-    if (!connCount || parseInt(connCount, 10) <= 0) {
+    const [, hbKeys] = await redis.scan(0, 'MATCH', `presence:heartbeat:${userId}:*`, 'COUNT', 20);
+    const hasLiveHeartbeat = Array.isArray(hbKeys) && hbKeys.length > 0;
+
+    if (!connCount || parseInt(connCount, 10) <= 0 || !hasLiveHeartbeat) {
       const data = await getPresence(userId);
       if (data && data.status === 'online') {
         data.status = 'offline';
@@ -94,12 +98,31 @@ export async function reconcilePresence() {
 
         const io = getIO();
         if (io) {
-          io.emit('presence:update', {
-            userId,
-            status: 'offline',
-            currentRoom: null,
-            customStatus: data.customStatus || null,
-          });
+          const userDoc = await User.findById(userId).select('privacySettings').lean();
+          const hidden = isUserOnlineHidden(
+            userDoc
+              ? {
+                  id: userId,
+                  username: '',
+                  privacySettings: userDoc.privacySettings as NonNullable<
+                    import('../../types').AuthUserContext['privacySettings']
+                  >,
+                }
+              : null,
+          );
+          if (!hidden) {
+            await emitFilteredPresenceUpdate(
+              io,
+              userId,
+              {
+                userId,
+                status: 'offline',
+                currentRoom: null,
+                customStatus: data.customStatus || null,
+              },
+              userDoc?.privacySettings?.blockedUsers,
+            );
+          }
         }
       }
     }
