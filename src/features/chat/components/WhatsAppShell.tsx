@@ -1,10 +1,10 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { useRouter, usePathname } from 'next/navigation';
+import { useRouter } from 'next/navigation';
 import { MessageSquare, Lock } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Room, User, Message, DMConversation, StatusStory } from '../../../types';
+import { Attachment, Room, User, Message, StatusStory } from '../../../types';
 import {
   SECTION_EASE,
   collapseBarVariants,
@@ -13,10 +13,11 @@ import {
   mobileSlideVariants,
   type NavigationDirection,
 } from '../../../shared/utils/animations';
+import type { ChatLocation, ForwardTarget, VoiceNoteMeta } from '../hooks/useChat';
 import WhatsAppHeader from './WhatsAppHeader';
 import WhatsAppComposer from './WhatsAppComposer';
+import WhatsAppSidebar from './WhatsAppSidebar';
 import MessageBubble from './MessageBubble';
-import ChatItemRow from './ChatItemRow';
 import ContactInfoDrawer from './ContactInfoDrawer';
 import MediaLightbox from './MediaLightbox';
 import StatusViewerModal from './StatusViewerModal';
@@ -29,19 +30,34 @@ import { formatDateSeparator } from '../../../shared/utils/dateUtils';
 import { api } from '../../../shared/utils/api';
 import { getSocket } from '../../../shared/utils';
 import { useToast } from '../../../shared/context/ToastContext';
+import {
+  buildChatItems,
+  ChatListTab,
+  collectLightboxMedia,
+  DMConversationEntry,
+  getEntityId,
+  getErrorText,
+  LightboxMediaItem,
+} from '../utils/whatsappHelpers';
 
 interface WhatsAppShellProps {
   currentUser: User;
   rooms: Room[];
-  conversations: any[];
+  conversations: DMConversationEntry[];
   activeRoom: Room | null;
-  activeDM: any;
+  activeDM: DMConversationEntry | null;
   messages: Message[];
   onlineUsers: string[];
   typingUsers: { userId: string; username: string }[];
   onSelectRoom: (room: Room) => void;
-  onSelectDM: (dm: DMConversation) => void;
-  onSendMessage: (text: string, attachments?: any[], location?: any, isVoiceNote?: boolean, voiceMeta?: any) => void;
+  onSelectDM: (dm: DMConversationEntry) => void;
+  onSendMessage: (
+    text: string,
+    attachments?: Attachment[],
+    location?: ChatLocation,
+    isVoiceNote?: boolean,
+    voiceMeta?: VoiceNoteMeta
+  ) => void;
   onSendTyping: () => void;
   onDeleteMessage: (messageId: string) => void;
   onDeleteForMe: (messageId: string) => void;
@@ -50,11 +66,11 @@ interface WhatsAppShellProps {
   activeRoomCall?: { roomId: string; isVideo: boolean; participantCount: number } | null;
   onJoinRoomCall?: (roomId: string) => void;
   canJoinRoomCall?: boolean;
-  onForwardMessage?: (target: any, message: Message) => Promise<void>;
+  onForwardMessage?: (target: ForwardTarget, message: Message) => Promise<void>;
   onLeaveRoom?: (roomId: string) => void;
   onBlockUser?: (userId: string) => void;
   onUnblockUser?: (userId: string) => void;
-  onUploadFile?: (file: File) => Promise<any>;
+  onUploadFile?: (file: File) => Promise<Attachment | null>;
 }
 
 export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
@@ -84,42 +100,35 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
   onUploadFile,
 }) => {
   const router = useRouter();
-  const pathname = usePathname();
   const { showToast } = useToast();
 
-  // Mobile navigation state
   const [mobileView, setMobileView] = useState<'sidebar' | 'chat'>('sidebar');
   const [mobileDirection, setMobileDirection] = useState<NavigationDirection>(1);
   const [chatDirection, setChatDirection] = useState<NavigationDirection>(1);
   const [searchFilter, setSearchFilter] = useState('');
-  const [activeTabFilter, setActiveTabFilter] = useState<'all' | 'unread' | 'groups' | 'contacts'>('all');
+  const [activeTabFilter, setActiveTabFilter] = useState<ChatListTab>('all');
   const [showRightDrawer, setShowRightDrawer] = useState(false);
   const [replyMessage, setReplyMessage] = useState<Message | null>(null);
 
-  // In-chat message search
   const [showInChatSearch, setShowInChatSearch] = useState(false);
   const [chatSearchTerm, setChatSearchTerm] = useState('');
 
-  // Status stories state
   const [statusStories, setStatusStories] = useState<StatusStory[]>([]);
   const [activeStoryIndex, setActiveStoryIndex] = useState<number | null>(null);
   const [showStatusModal, setShowStatusModal] = useState(false);
   const [showStatusViewer, setShowStatusViewer] = useState(false);
 
-  // Modals state
   const [showNewChatModal, setShowNewChatModal] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [forwardingMessage, setForwardingMessage] = useState<Message | null>(null);
 
-  // Lightbox state
-  const [lightboxMedia, setLightboxMedia] = useState<any[]>([]);
+  const [lightboxMedia, setLightboxMedia] = useState<LightboxMediaItem[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState(0);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
 
   const messagesContainerRef = useRef<HTMLDivElement>(null);
-  const myId = currentUser?.id || (currentUser as any)?._id;
+  const myId = getEntityId(currentUser);
 
-  // Viewport breakpoint detection
   const [isMobile, setIsMobile] = useState(false);
   useEffect(() => {
     const checkMobile = () => setIsMobile(window.innerWidth < 768);
@@ -128,7 +137,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
     return () => window.removeEventListener('resize', checkMobile);
   }, []);
 
-  // Sync mobile view with active room/DM selection
   useEffect(() => {
     if (activeRoom || activeDM) {
       setMobileDirection(1);
@@ -139,43 +147,38 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
     }
   }, [activeRoom?.id, activeDM?.id]);
 
-  // Fetch status feed
   const fetchStatusFeed = async () => {
     try {
       const res = await api.get('/status/feed');
       if (res.data?.statuses) {
         setStatusStories(res.data.statuses);
       }
-    } catch (err: any) {
-      console.warn('[status] fetch feed error:', err.message);
+    } catch (err: unknown) {
+      console.warn('[status] fetch feed error:', getErrorText(err, 'Unknown error'));
     }
   };
 
   useEffect(() => {
     fetchStatusFeed();
     const socket = getSocket();
-    if (socket) {
-      socket.on('status:new', (newStatus: StatusStory) => {
-        setStatusStories((prev) => [newStatus, ...prev.filter((s) => s.id !== newStatus.id)]);
-      });
-      return () => {
-        socket.off('status:new');
-      };
-    }
+    if (!socket) return;
+    socket.on('status:new', (newStatus: StatusStory) => {
+      setStatusStories((prev) => [newStatus, ...prev.filter((s) => s.id !== newStatus.id)]);
+    });
+    return () => {
+      socket.off('status:new');
+    };
   }, []);
 
-  // Auto-scroll to bottom on new messages
   useEffect(() => {
-    if (messagesContainerRef.current) {
-      requestAnimationFrame(() => {
-        if (messagesContainerRef.current) {
-          messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
-        }
-      });
-    }
+    if (!messagesContainerRef.current) return;
+    requestAnimationFrame(() => {
+      if (messagesContainerRef.current) {
+        messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+      }
+    });
   }, [messages.length]);
 
-  // Handle mobile back to chat list
   const handleBackToSidebar = () => {
     setMobileDirection(-1);
     setMobileView('sidebar');
@@ -184,110 +187,39 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
     setChatSearchTerm('');
   };
 
-  // Combine and sort chat items (DMs + Group Channels)
-  const combinedChatItems = useMemo(() => {
-    const list: any[] = [];
+  const combinedChatItems = useMemo(
+    () =>
+      buildChatItems({
+        conversations,
+        rooms,
+        searchFilter,
+        activeTabFilter,
+        myId,
+        currentUsername: currentUser.username,
+      }),
+    [conversations, rooms, searchFilter, activeTabFilter, myId, currentUser.username]
+  );
 
-    // Add DM conversations
-    for (const c of conversations) {
-      const partnerUser = c.partner;
-      const lastMsg = c.lastMessage || c.room?.lastMessage;
-      const senderId = lastMsg?.senderId || (typeof lastMsg?.sender === 'object' ? lastMsg.sender?.id || lastMsg.sender?._id : lastMsg?.sender);
-      const isLastMsgMe = senderId ? String(senderId) === String(myId) : false;
-      const lastMsgStatus = lastMsg?.deliveryStatus || lastMsg?.status || 'sent';
-
-      list.push({
-        type: 'dm',
-        id: c.id,
-        name: partnerUser?.name || partnerUser?.username || 'User',
-        avatar: partnerUser?.profileImage,
-        lastMessage: lastMsg?.text || (lastMsg?.attachments?.length ? 'Attachment' : ''),
-        lastMessageTime: lastMsg?.createdAt ? new Date(lastMsg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '',
-        unreadCount: c.unreadCount || 0,
-        rawTime: lastMsg?.createdAt ? new Date(lastMsg.createdAt).getTime() : 0,
-        isLastMsgMe,
-        lastMsgStatus,
-        partner: partnerUser,
-        room: c.room,
-        dm: c,
-      });
-    }
-
-    // Add group channels
-    for (const r of rooms) {
-      if (r.isDM) continue;
-      const lastMsg = r.lastMessage;
-      const senderId = lastMsg?.senderId || (typeof lastMsg?.sender === 'object' ? lastMsg.sender?.id || lastMsg.sender?._id : lastMsg?.sender);
-      const isLastMsgMe = senderId
-        ? String(senderId) === String(myId)
-        : (lastMsg?.senderUsername && lastMsg.senderUsername === currentUser.username);
-      const lastMsgStatus = lastMsg?.deliveryStatus || lastMsg?.status || 'sent';
-
-      list.push({
-        type: 'group',
-        id: r.id,
-        name: r.name,
-        avatar: r.groupIcon,
-        lastMessage: lastMsg?.text || (lastMsg?.attachments?.length ? 'Attachment' : ''),
-        lastMessageTime: lastMsg?.createdAt ? new Date(lastMsg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '',
-        unreadCount: r.unreadCount || 0,
-        rawTime: lastMsg?.createdAt ? new Date(lastMsg.createdAt).getTime() : 0,
-        isLastMsgMe: !!isLastMsgMe,
-        lastMsgStatus,
-        room: r,
-      });
-    }
-
-    // Sort newest message first
-    list.sort((a, b) => b.rawTime - a.rawTime);
-
-    // Apply search filter and tab filter
-    return list.filter((item) => {
-      if (searchFilter && !item.name.toLowerCase().includes(searchFilter.toLowerCase())) {
-        return false;
-      }
-      if (activeTabFilter === 'unread' && item.unreadCount === 0) return false;
-      if (activeTabFilter === 'groups' && item.type !== 'group') return false;
-      if (activeTabFilter === 'contacts' && item.type !== 'dm') return false;
-      return true;
-    });
-  }, [conversations, rooms, searchFilter, activeTabFilter, myId, currentUser.username]);
-
-  // Active chat details
   const currentPartner = activeDM?.partner;
-  const isCurrentOnline = currentPartner ? onlineUsers.includes(currentPartner.id || (currentPartner as any)._id) : false;
-  const isCurrentTyping = currentPartner
-    ? typingUsers.some((u) => u.userId === currentPartner.id || u.userId === (currentPartner as any)._id)
+  const currentPartnerId = getEntityId(currentPartner);
+  const isCurrentOnline = currentPartnerId ? onlineUsers.includes(currentPartnerId) : false;
+  const isCurrentTyping = currentPartnerId
+    ? typingUsers.some((u) => u.userId === currentPartnerId)
     : false;
 
   const currentChatTitle = activeDM
-    ? (currentPartner?.name || currentPartner?.username || 'User')
-    : (activeRoom?.name || 'Select a chat');
+    ? currentPartner?.name || currentPartner?.username || 'User'
+    : activeRoom?.name || 'Select a chat';
 
   const currentChatAvatar = activeDM ? currentPartner?.profileImage : activeRoom?.groupIcon;
 
-  // Media lightbox trigger
-  const handleOpenMedia = (mediaItem: any) => {
-    const allMedia: any[] = [];
-    messages.forEach((m) => {
-      (m.attachments || []).forEach((att) => {
-        allMedia.push({
-          url: att.url,
-          filename: att.filename,
-          fileType: att.fileType,
-          senderUsername: m.senderUsername,
-          createdAt: m.createdAt,
-        });
-      });
-    });
-
-    const foundIdx = allMedia.findIndex((item) => item.url === mediaItem.url);
-    setLightboxMedia(allMedia.length > 0 ? allMedia : [mediaItem]);
-    setLightboxIndex(foundIdx >= 0 ? foundIdx : 0);
+  const handleOpenMedia = (mediaItem: LightboxMediaItem) => {
+    const { items, initialIndex } = collectLightboxMedia(messages, mediaItem);
+    setLightboxMedia(items);
+    setLightboxIndex(initialIndex);
     setIsLightboxOpen(true);
   };
 
-  // Filter messages by in-chat keyword search
   const filteredMessages = useMemo(() => {
     if (!chatSearchTerm.trim()) return messages;
     const term = chatSearchTerm.toLowerCase();
@@ -299,7 +231,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
     );
   }, [messages, chatSearchTerm]);
 
-  // Group messages by date with sticky pills
   const renderMessagesWithDatePills = () => {
     const elements: React.ReactNode[] = [];
     let lastDateStr = '';
@@ -337,159 +268,27 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
 
   const activeChatKey = activeDM?.id ? `dm-${activeDM.id}` : activeRoom?.id ? `room-${activeRoom.id}` : 'empty';
 
-  const sidebarContent = (
-    <>
-      {/* Sidebar Header */}
-      <div className="wa-header">
-          <div className="flex items-center gap-3">
-            {currentUser.profileImage ? (
-              <img
-                src={currentUser.profileImage}
-                alt={currentUser.username}
-                className="wa-header-avatar cursor-pointer"
-                title="Profile Settings"
-                onClick={() => router.push('/settings')}
-              />
-            ) : (
-              <div
-                className="wa-header-avatar flex items-center justify-center font-bold text-sm text-[var(--wa-green-primary)] cursor-pointer"
-                onClick={() => router.push('/settings')}
-              >
-                {currentUser.username.slice(0, 2).toUpperCase()}
-              </div>
-            )}
-            <span className="font-bold text-sm text-[var(--wa-text-primary)]">
-              DropTalk
-            </span>
-          </div>
-
-          <div className="wa-header-actions">
-            {/* Status Story Ring Trigger */}
-            <button
-              onClick={() => setShowStatusModal(true)}
-              className="wa-icon-btn relative"
-              title="Status updates"
-            >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <circle cx="12" cy="12" r="10" />
-                <path d="M12 2a10 10 0 0 1 10 10" />
-              </svg>
-              {statusStories.length > 0 && (
-                <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 bg-[var(--wa-green-primary)] rounded-full ring-2 ring-[var(--wa-panel-header)]" />
-              )}
-            </button>
-
-            {/* New Chat / New Group */}
-            <button
-              onClick={() => setShowNewChatModal(true)}
-              className="wa-icon-btn"
-              title="New chat or group"
-            >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                <circle cx="9" cy="7" r="4" />
-                <line x1="19" y1="8" x2="19" y2="14" />
-                <line x1="22" y1="11" x2="16" y2="11" />
-              </svg>
-            </button>
-
-            {/* Settings */}
-            <button
-              onClick={() => router.push('/settings')}
-              className="wa-icon-btn"
-              title="Settings"
-            >
-              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <circle cx="12" cy="12" r="3" />
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-              </svg>
-            </button>
-          </div>
-        </div>
-
-        {/* Search Bar & Filter Tabs */}
-        <div className="p-2 border-b border-[var(--wa-border)] bg-[var(--wa-panel-bg)] space-y-2">
-          <div className="flex items-center gap-2 bg-[var(--wa-panel-search)] px-3 py-1.5 rounded-lg border border-[var(--wa-border)]">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-[var(--wa-text-secondary)]">
-              <circle cx="11" cy="11" r="8" />
-              <line x1="21" y1="21" x2="16.65" y2="16.65" />
-            </svg>
-            <input
-              type="text"
-              value={searchFilter}
-              onChange={(e) => setSearchFilter(e.target.value)}
-              placeholder="Search or start new chat"
-              className="w-full bg-transparent border-none outline-none text-xs text-[var(--wa-text-primary)]"
-            />
-            {searchFilter && (
-              <button onClick={() => setSearchFilter('')} className="text-xs text-[var(--wa-text-secondary)]">
-                ✕
-              </button>
-            )}
-          </div>
-
-          {/* Filter Pills */}
-          <div className="flex items-center gap-1.5 text-xs overflow-x-auto">
-            {(['all', 'unread', 'groups', 'contacts'] as const).map((tab) => (
-              <button
-                key={tab}
-                onClick={() => setActiveTabFilter(tab)}
-                className={`wa-tab-pill ${activeTabFilter === tab ? 'active' : ''}`}
-              >
-                {tab === 'all' && 'All'}
-                {tab === 'unread' && 'Unread'}
-                {tab === 'groups' && 'Groups'}
-                {tab === 'contacts' && 'Contacts'}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Conversations Scrollable List */}
-        <div className="wa-chat-list">
-          {combinedChatItems.length === 0 ? (
-            <div className="p-8 text-center text-xs text-[var(--wa-text-secondary)]">
-              No conversations found.
-            </div>
-          ) : (
-            combinedChatItems.map((item) => (
-              <ChatItemRow
-                key={item.id}
-                id={item.id}
-                name={item.name}
-                avatar={item.avatar}
-                lastMessage={item.lastMessage}
-                lastMessageTime={item.lastMessageTime}
-                unreadCount={item.unreadCount}
-                isLastMsgMe={item.isLastMsgMe}
-                lastMsgStatus={item.lastMsgStatus}
-                isActive={
-                  item.type === 'dm'
-                    ? activeDM?.id === item.id
-                    : activeRoom?.id === item.id
-                }
-                isDM={item.type === 'dm'}
-                hasActiveStatus={statusStories.some(
-                  (s) => (s.user?.id || (s.user as any)?._id)?.toString() === item.partner?.id?.toString()
-                )}
-                onClick={() => {
-                  if (item.type === 'dm') onSelectDM(item.dm);
-                  else onSelectRoom(item.room);
-                }}
-                onStatusClick={() => {
-                  const idx = statusStories.findIndex(
-                    (s) => (s.user?.id || (s.user as any)?._id)?.toString() === item.partner?.id?.toString()
-                  );
-                  if (idx >= 0) {
-                    setActiveStoryIndex(idx);
-                    setShowStatusViewer(true);
-                  }
-                }}
-              />
-            ))
-          )}
-        </div>
-    </>
+  const sidebarNode = (
+    <WhatsAppSidebar
+      currentUser={currentUser}
+      chatItems={combinedChatItems}
+      activeRoom={activeRoom}
+      activeDM={activeDM}
+      statusStories={statusStories}
+      searchFilter={searchFilter}
+      activeTabFilter={activeTabFilter}
+      onSearchFilterChange={setSearchFilter}
+      onTabFilterChange={setActiveTabFilter}
+      onOpenSettings={() => router.push('/settings')}
+      onOpenStatusModal={() => setShowStatusModal(true)}
+      onOpenNewChatModal={() => setShowNewChatModal(true)}
+      onSelectDM={onSelectDM}
+      onSelectRoom={onSelectRoom}
+      onOpenStoryIndex={(idx) => {
+        setActiveStoryIndex(idx);
+        setShowStatusViewer(true);
+      }}
+    />
   );
 
   const mainAreaContent = (
@@ -504,7 +303,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
           exit="exit"
           className="flex flex-col flex-1 min-h-0 h-full w-full"
         >
-          {/* WhatsApp Top Chat Header */}
           <WhatsAppHeader
             title={currentChatTitle}
             subtitle={activeDM ? (isCurrentOnline ? 'online' : 'offline') : `${activeRoom?.members?.length || 0} participants`}
@@ -519,7 +317,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
             onOpenInfo={() => setShowRightDrawer((prev) => !prev)}
           />
 
-          {/* Ongoing Group Call Join Banner */}
           {!activeDM && activeRoom && activeRoomCall && canJoinRoomCall && (
             <div className="ongoing-call-banner">
               <div className="ongoing-call-info">
@@ -538,7 +335,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
             </div>
           )}
 
-          {/* In-chat search bar toggle */}
           <AnimatePresence>
             {showInChatSearch && (
               <motion.div
@@ -570,7 +366,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
             )}
           </AnimatePresence>
 
-          {/* WhatsApp Doodle Wallpaper Messages Container */}
           <div
             ref={messagesContainerRef}
             className="flex-1 overflow-y-auto px-4 py-3 flex flex-col wa-doodle-bg relative"
@@ -579,7 +374,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
             <ScrollToBottom containerRef={messagesContainerRef} />
           </div>
 
-          {/* WhatsApp Composer */}
           <WhatsAppComposer
             onSendMessage={onSendMessage}
             onTyping={onSendTyping}
@@ -590,7 +384,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
           />
         </motion.div>
       ) : (
-        /* Empty Chat Splash */
         <motion.div
           key="empty-splash"
           custom={chatDirection}
@@ -630,7 +423,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
               exit="exit"
               className="wa-sidebar"
             >
-              {sidebarContent}
+              {sidebarNode}
             </motion.div>
           ) : (
             <motion.div
@@ -648,19 +441,11 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
         </AnimatePresence>
       ) : (
         <>
-          {/* ── 1. LEFT SIDEBAR (Chats List & Navigation) ── */}
-          <div className="wa-sidebar">
-            {sidebarContent}
-          </div>
-
-          {/* ── 2. MAIN CHAT VIEW (Active Conversation) ── */}
-          <div className="wa-main-area">
-            {mainAreaContent}
-          </div>
+          <div className="wa-sidebar">{sidebarNode}</div>
+          <div className="wa-main-area">{mainAreaContent}</div>
         </>
       )}
 
-      {/* ── 3. RIGHT CONTACT / GROUP INFO DRAWER ── */}
       <AnimatePresence>
         {showRightDrawer && (activeRoom || activeDM) && (
           <motion.div
@@ -678,22 +463,22 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
               currentUserId={myId}
               onClose={() => setShowRightDrawer(false)}
               isBlocked={(currentUser.privacySettings?.blockedUsers || []).some(
-                (id: any) => id?.toString() === currentPartner?.id?.toString()
+                (id) => String(id) === currentPartnerId
               )}
               onBlockUser={async (targetId) => {
                 try {
                   await api.post('/auth/block-user', { targetUserId: targetId });
                   onBlockUser?.(targetId);
-                } catch (err: any) {
-                  showToast(err.response?.data?.error || 'Failed to block user', 'error');
+                } catch (err: unknown) {
+                  showToast(getErrorText(err, 'Failed to block user'), 'error');
                 }
               }}
               onUnblockUser={async (targetId) => {
                 try {
                   await api.post('/auth/unblock-user', { targetUserId: targetId });
                   onUnblockUser?.(targetId);
-                } catch (err: any) {
-                  showToast(err.response?.data?.error || 'Failed to unblock user', 'error');
+                } catch (err: unknown) {
+                  showToast(getErrorText(err, 'Failed to unblock user'), 'error');
                 }
               }}
               onLeaveRoom={() => {
@@ -722,7 +507,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
         )}
       </AnimatePresence>
 
-      {/* ── 4. STATUS UPDATES MODAL (List + Create + Delete) ── */}
       <AnimatePresence>
         {showStatusModal && (
           <motion.div
@@ -747,7 +531,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
         )}
       </AnimatePresence>
 
-      {/* ── 5. FULLSCREEN STATUS STORY VIEWER ── */}
       <AnimatePresence>
         {showStatusViewer && statusStories.length > 0 && activeStoryIndex !== null && (
           <motion.div
@@ -767,7 +550,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                 setActiveStoryIndex(null);
               }}
               onRecordView={(statusId) => api.post(`/status/${statusId}/view`)}
-              onReplyToStatus={(partnerId, text) => {
+              onReplyToStatus={(_partnerId, text) => {
                 onSendMessage(text);
               }}
               onDeleteStatus={async (statusId) => {
@@ -780,7 +563,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
         )}
       </AnimatePresence>
 
-      {/* ── 6. NEW CONVERSATION & GROUP MODAL ── */}
       <AnimatePresence>
         {showNewChatModal && (
           <motion.div
@@ -794,33 +576,26 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
               currentUserId={myId}
               onClose={() => setShowNewChatModal(false)}
               onStartDM={(targetUserId) => {
-                const found = conversations.find(
-                  (c: any) => c.partner?.id === targetUserId || c.partner?._id === targetUserId
-                );
+                const found = conversations.find((c) => getEntityId(c.partner) === targetUserId);
                 if (found) {
                   onSelectDM(found);
-                } else {
-                  api
-                    .post('/dm/send', { toUserId: targetUserId, text: 'Hi! Started a new chat.' })
-                    .then((res) => {
-                      if (res.data?.room) {
-                        onSelectDM(res.data.room);
-                      }
-                    })
-                    .catch((err) => {
-                      showToast(err.response?.data?.error || 'Failed to start direct message', 'error');
-                    });
+                  return;
                 }
+                api
+                  .post('/dm/send', { toUserId: targetUserId, text: 'Hi! Started a new chat.' })
+                  .then((res) => {
+                    if (res.data?.room) onSelectDM(res.data.room);
+                  })
+                  .catch((err: unknown) => {
+                    showToast(getErrorText(err, 'Failed to start direct message'), 'error');
+                  });
               }}
-              onGroupCreated={(newRoom) => {
-                onSelectRoom(newRoom);
-              }}
+              onGroupCreated={(newRoom) => onSelectRoom(newRoom)}
             />
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* ── 7. GROUP INVITE LINK MODAL ── */}
       <AnimatePresence>
         {showInviteModal && activeRoom && (
           <motion.div
@@ -840,7 +615,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
         )}
       </AnimatePresence>
 
-      {/* ── 8. FORWARD MESSAGE MODAL ── */}
       <AnimatePresence>
         {forwardingMessage && (
           <motion.div
@@ -866,7 +640,6 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
         )}
       </AnimatePresence>
 
-      {/* ── 9. FULLSCREEN MEDIA LIGHTBOX ── */}
       <AnimatePresence>
         {isLightboxOpen && (
           <motion.div
