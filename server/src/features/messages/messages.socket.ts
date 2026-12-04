@@ -320,6 +320,7 @@ export function registerMessageHandlers(
         await msg.save();
       }
 
+      cacheService.delete(`msgs:${roomId}:${socket.user.id}`);
       socket.emit('message:deleted-for-me', { roomId, messageId });
       ack?.({ ok: true });
     } catch (err) {
@@ -397,6 +398,9 @@ export function registerMessageHandlers(
           validReplyTo = replyStr;
         }
 
+        const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
+        const expiresAt = timerMs ? new Date(Date.now() + timerMs) : null;
+
         const msg = await Message.create({
           room: roomId,
           sender: socket.user.id,
@@ -404,6 +408,7 @@ export function registerMessageHandlers(
           parentMessage: parentMessageId,
           clientMsgId: clientMsgId || null,
           replyTo: validReplyTo,
+          expiresAt,
         });
 
         const payload = {
@@ -434,6 +439,14 @@ export function registerMessageHandlers(
     try {
       if (!roomId || !messageId || !emoji) throw new Error('roomId, messageId, and emoji required');
       if (!joined.has(roomId)) throw new Error('join the room first');
+
+      const room = await Room.findById(roomId);
+      if (!room) throw new Error('room not found');
+      if ((room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id) || !room.members.some((m) => m.user.toString() === socket.user.id)) {
+        joined.delete(roomId);
+        socket.leave(roomId);
+        throw new Error('not a member of this room');
+      }
 
       let msg = await Message.findOne({ _id: messageId, room: roomId });
       if (!msg) throw new Error('message not found');
@@ -513,6 +526,16 @@ export function registerMessageHandlers(
       if (!roomId || !messageId || !text?.trim()) throw new Error('roomId, messageId, and text required');
       if (!joined.has(roomId)) throw new Error('join the room first');
 
+      const room = await Room.findById(roomId);
+      if (!room) throw new Error('room not found');
+      const member = room.members.find((m) => m.user.toString() === socket.user.id);
+      if ((room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id) || !member) {
+        joined.delete(roomId);
+        socket.leave(roomId);
+        throw new Error('not a member of this room');
+      }
+      if (member.muted) throw new Error('you are muted in this room');
+
       const msg = await Message.findOne({ _id: messageId, room: roomId });
       if (!msg) throw new Error('message not found');
       if (msg.sender.toString() !== socket.user.id) throw new Error('only the author can edit this message');
@@ -547,6 +570,11 @@ export function registerMessageHandlers(
 
       const room = await Room.findById(roomId);
       if (!room) throw new Error('room not found');
+      if ((room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id) || !room.members.some((m) => m.user.toString() === socket.user.id)) {
+        joined.delete(roomId);
+        socket.leave(roomId);
+        throw new Error('not a member of this room');
+      }
 
       const msg = await Message.findOne({ _id: messageId, room: roomId });
       if (!msg) throw new Error('message not found');
@@ -572,6 +600,11 @@ export function registerMessageHandlers(
 
       const room = await Room.findById(roomId);
       if (!room) throw new Error('room not found');
+      if ((room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id) || !room.members.some((m) => m.user.toString() === socket.user.id)) {
+        joined.delete(roomId);
+        socket.leave(roomId);
+        throw new Error('not a member of this room');
+      }
 
       if (room.pinnedMessages) {
         room.pinnedMessages = room.pinnedMessages.filter((p) => p.toString() !== messageId);
@@ -588,15 +621,29 @@ export function registerMessageHandlers(
 
   socket.on('message:ack-received', async ({ roomId, messageId }: { roomId: string; messageId: string }, ack?: AckFn) => {
     try {
-      if (!roomId || !messageId) return ack?.({ ok: false, error: 'roomId and messageId required' });
+      if (!roomId || !messageId || !mongoose.Types.ObjectId.isValid(roomId) || !mongoose.Types.ObjectId.isValid(messageId)) {
+        return ack?.({ ok: false, error: 'valid roomId and messageId required' });
+      }
 
-      const msg = await Message.findById(messageId);
+      const room = await Room.findById(roomId).select('members bannedUsers').lean();
+      if (!room) return ack?.({ ok: false, error: 'room not found' });
+      const isMember = (room.members || []).some((m) => m.user.toString() === socket.user.id);
+      const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id);
+      if (!isMember || isBanned) {
+        return ack?.({ ok: false, error: 'not authorized for this room' });
+      }
+
+      const msg = await Message.findOne({ _id: messageId, room: roomId });
       if (!msg) return ack?.({ ok: false, error: 'message not found' });
+      if (msg.sender.toString() === socket.user.id) {
+        return ack?.({ ok: true });
+      }
 
       if (msg.deliveryStatus === 'sent') {
         msg.deliveryStatus = 'delivered';
         msg.deliveredAt = new Date();
         await msg.save();
+        cacheService.delete(`msgs:${roomId}:*`);
 
         const deliveredPayload = {
           roomId,

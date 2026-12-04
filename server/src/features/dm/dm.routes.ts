@@ -121,16 +121,26 @@ router.post('/send', async (req, res) => {
     }
 
     const existingCount = await Message.countDocuments({ room: room._id });
-    if (room.dmStatus === 'pending' && existingCount > 0) {
-      return res.json({ room: room.toClient(), alreadySent: true });
+    if (room.dmStatus === 'pending') {
+      if (room.dmInitiator && room.dmInitiator.toString() !== fromUserId) {
+        return res.status(403).json({ error: 'DM request is pending acceptance' });
+      }
+      if (existingCount > 0) {
+        return res.json({ room: room.toClient(), alreadySent: true });
+      }
     }
+
+    const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
+    const expiresAt = timerMs ? new Date(Date.now() + timerMs) : null;
 
     const msg = await Message.create({
       room: room._id,
       sender: fromUserId,
       text: trimmedText,
       attachments: Array.isArray(attachments) ? attachments : [],
+      expiresAt,
     });
+    cacheService.delete(`msgs:${room._id.toString()}:*`);
 
     const io = getIO();
     const payload = {
@@ -195,7 +205,13 @@ router.get('/conversations', async (req, res) => {
           }
         }
 
-        const lastMsg = await Message.findOne({ room: room._id }).sort({ createdAt: -1 }).lean();
+        const lastMsg = await Message.findOne({
+          room: room._id,
+          deletedFor: { $ne: userId },
+          $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
+        })
+          .sort({ createdAt: -1 })
+          .lean();
 
         return {
           ...room.toClient(),
@@ -277,6 +293,7 @@ router.delete('/:roomId', async (req, res) => {
 
     await Message.deleteMany({ room: room._id });
     await room.deleteOne();
+    cacheService.delete(`msgs:${roomIdStr}:*`);
 
     const io = getIO();
     if (io) {
@@ -306,11 +323,11 @@ router.get('/:roomId/messages', async (req, res) => {
     });
     if (!room) return res.status(404).json({ error: 'DM not found' });
 
-    const query: {
-      room: string;
-      parentMessage: null;
-      _id?: { $gt?: mongoose.Types.ObjectId; $lt?: mongoose.Types.ObjectId };
-    } = { room: roomId, parentMessage: null };
+    const query: Record<string, unknown> = {
+      room: roomId,
+      parentMessage: null,
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
+    };
     if (after && mongoose.Types.ObjectId.isValid(String(after))) {
       query._id = { $gt: new mongoose.Types.ObjectId(String(after)) };
     } else if (before && mongoose.Types.ObjectId.isValid(String(before))) {

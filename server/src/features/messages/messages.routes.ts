@@ -94,24 +94,35 @@ async function verifyRoomAccess(
 
 router.use(requireAuth);
 
+router.param('messageId', (_req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ error: 'Invalid messageId' });
+  }
+  next();
+});
+
+const ACTIVE_EXPIRY_FILTER = () => ({ $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] });
+
 router.get('/:roomId/messages', async (req, res) => {
   try {
     const roomId = String(req.params.roomId);
     const { after, before, limit } = req.query;
 
-    const cacheKey = `msgs:${roomId}:${req.user.id}`;
-    if (!after && !before && (!limit || parseInt(String(limit), 10) === 50)) {
-      const cached = cacheService.get<unknown[]>(cacheKey);
-      if (cached) {
-        return res.json({ messages: cached });
-      }
-    }
-
     const room = await verifyRoomAccess(roomId, req.user.id, res);
     if (!room) return;
 
-    const query: { room: string; _id?: { $gt?: mongoose.Types.ObjectId; $lt?: mongoose.Types.ObjectId } } = {
+    const cacheKey = `msgs:${roomId}:${req.user.id}`;
+    const isDefaultFetch = !after && !before && (!limit || parseInt(String(limit), 10) === 50);
+    if (isDefaultFetch) {
+      const cached = cacheService.get<{ messages: unknown[]; hasMore: boolean }>(cacheKey);
+      if (cached) {
+        return res.json(cached);
+      }
+    }
+
+    const query: Record<string, unknown> = {
       room: roomId,
+      ...ACTIVE_EXPIRY_FILTER(),
     };
     if (after) {
       const afterStr = String(after);
@@ -165,13 +176,14 @@ router.get('/:roomId/messages', async (req, res) => {
       replyToData: m.replyTo ? replyToMap[m.replyTo.toString()] || null : null,
     }));
 
-    if (!after && !before && (!limit || parseInt(String(limit), 10) === 50)) {
-      cacheService.set(cacheKey, clientMsgs, 60);
+    const hasMore = messages.length === cap;
+    if (isDefaultFetch) {
+      cacheService.set(cacheKey, { messages: clientMsgs, hasMore }, 60);
     }
 
     res.json({
       messages: clientMsgs,
-      hasMore: filtered.length === cap,
+      hasMore,
     });
   } catch (err) {
     console.error('[messages] fetch error:', getErrorMessage(err));
@@ -440,6 +452,16 @@ async function handleMessageEdit(req: Request, res: Response) {
       return res.status(400).json({ error: 'Message text required' });
     }
 
+    const room = await verifyRoomAccess(roomId, req.user.id, res, true);
+    if (!room) return;
+    if ((room.bannedUsers || []).some((b) => b.user.toString() === req.user.id)) {
+      return res.status(403).json({ error: 'you are banned from this room' });
+    }
+    const member = room.members.find((m) => m.user.toString() === req.user.id);
+    if (member?.muted) {
+      return res.status(403).json({ error: 'you are muted in this room' });
+    }
+
     const message = await Message.findOne({ _id: messageId, room: roomId });
     if (!message) return res.status(404).json({ error: 'Message not found' });
 
@@ -494,6 +516,7 @@ async function handleDeleteForMe(req: Request, res: Response) {
       await message.save();
     }
 
+    cacheService.delete(`msgs:${roomId}:${req.user.id}`);
     getIO()?.to(`user:${req.user.id}`).emit('message:deleted-for-me', { roomId, messageId });
     res.json({ ok: true, messageId });
   } catch (err) {
@@ -609,6 +632,7 @@ router.get('/:roomId/pinned', async (req, res) => {
       _id: { $in: pinnedIds },
       room: roomId,
       deleted: false,
+      ...ACTIVE_EXPIRY_FILTER(),
     })
       .populate('sender', 'username profileImage')
       .sort({ createdAt: -1 });
@@ -698,6 +722,7 @@ router.get('/:roomId/messages/search', async (req, res) => {
       room: roomId,
       text: new RegExp(escapeRegex(q), 'i'),
       deleted: false,
+      ...ACTIVE_EXPIRY_FILTER(),
     })
       .populate('sender', 'username profileImage')
       .sort({ createdAt: -1 })
@@ -773,6 +798,7 @@ export async function backfillMessages(
         const messages = await Message.find({
           room: new mongoose.Types.ObjectId(r.roomId),
           _id: { $gt: new mongoose.Types.ObjectId(r.after) },
+          $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
         })
           .sort({ _id: 1 })
           .limit(100)

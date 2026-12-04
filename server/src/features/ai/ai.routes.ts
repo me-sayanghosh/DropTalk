@@ -1,5 +1,7 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { requireAuth } from '../../shared/middleware/auth';
+import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { Message } from '../messages/message.model';
 import { Room } from '../rooms/room.model';
 import { getErrorMessage } from '../../shared/utils/helpers';
@@ -13,12 +15,31 @@ interface PopulatedMessage {
   text?: string;
 }
 
-async function fetchMemberMessages(roomId: string, userId: string, limit: number) {
-  const room = await Room.findById(roomId);
-  if (!room) throw new Error('room not found');
-  if (!room.members.some((m) => m.user.toString() === userId)) throw new Error('not a member');
+class HttpRouteError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
-  return Message.find({ room: room.id, deleted: false, parentMessage: null })
+async function fetchMemberMessages(roomId: string, userId: string, limit: number) {
+  if (!mongoose.Types.ObjectId.isValid(roomId)) {
+    throw new HttpRouteError(400, 'invalid roomId');
+  }
+  const room = await Room.findById(roomId);
+  if (!room) throw new HttpRouteError(404, 'room not found');
+  if (!room.members.some((m) => m.user.toString() === userId)) {
+    throw new HttpRouteError(403, 'not a member');
+  }
+
+  return Message.find({
+    room: room.id,
+    deleted: false,
+    deletedFor: { $ne: userId },
+    parentMessage: null,
+    $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
+  })
     .sort({ createdAt: -1 })
     .limit(limit)
     .populate<{ sender: { username?: string } | null }>('sender', 'username')
@@ -43,12 +64,20 @@ async function generateGeminiText(prompt: string): Promise<string> {
     error?: { message?: string };
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
-  if (!response.ok) throw new Error(data.error?.message || 'Gemini API error');
+  if (!response.ok) throw new HttpRouteError(502, data.error?.message || 'Gemini API error');
   return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+}
+
+function sendAiError(res: import('express').Response, err: unknown) {
+  const status = err instanceof HttpRouteError ? err.status : 500;
+  return res.status(status).json({ error: getErrorMessage(err) });
 }
 
 router.post('/:roomId/summarize', requireAuth, async (req, res) => {
   try {
+    const allowed = await checkSocketRateLimit(req.user.id, 'ai', { windowMs: 60000, max: 20 });
+    if (!allowed) return res.status(429).json({ error: 'AI rate limit exceeded' });
+
     const messages = await fetchMemberMessages(String(req.params.roomId), req.user.id, 200);
 
     if (!GEMINI_API_KEY) {
@@ -66,21 +95,27 @@ router.post('/:roomId/summarize', requireAuth, async (req, res) => {
     const summary = (await generateGeminiText(prompt)) || 'No summary available.';
     res.json({ summary });
   } catch (err) {
-    res.status(400).json({ error: getErrorMessage(err) });
+    sendAiError(res, err);
   }
 });
 
 router.post('/:roomId/suggest', requireAuth, async (req, res) => {
   try {
+    const allowed = await checkSocketRateLimit(req.user.id, 'ai', { windowMs: 60000, max: 20 });
+    if (!allowed) return res.status(429).json({ error: 'AI rate limit exceeded' });
+
     const { message } = req.body || {};
-    if (!message || typeof message !== 'string') throw new Error('message required');
+    if (!message || typeof message !== 'string' || !message.trim()) {
+      return res.status(400).json({ error: 'message required' });
+    }
+    const cleanInput = message.trim().slice(0, 1000);
 
     const recent = await fetchMemberMessages(String(req.params.roomId), req.user.id, 50);
 
     if (!GEMINI_API_KEY) {
       return res.json({
         suggestions: [
-          `Thanks, I will look into "${message.slice(0, 30)}" shortly!`,
+          `Thanks, I will look into "${cleanInput.slice(0, 30)}" shortly!`,
           'Could you provide a few more details?',
           "Sounds good! Let's proceed with that.",
         ],
@@ -88,29 +123,27 @@ router.post('/:roomId/suggest', requireAuth, async (req, res) => {
     }
 
     const context = formatChatLog(recent);
-    const prompt = `You are an AI assistant inside a group chat. Given the recent conversation context and the user's incomplete message, suggest 3 short completion options (each under 30 words). Return ONLY a JSON array of 3 strings, nothing else.\n\nRecent context:\n${context}\n\nUser's message: ${message}`;
+    const prompt = `You are an AI assistant inside a group chat. Given the recent conversation context and the user's incomplete message, suggest 3 short completion options (each under 30 words). Return ONLY a JSON array of 3 strings, nothing else.\n\nRecent context:\n${context}\n\nUser's message: ${cleanInput}`;
     const text = (await generateGeminiText(prompt)) || '[]';
 
     let suggestions: string[] = [];
     try {
-      const match = text.match(/\[[\s\S]*\]/);
-      suggestions = match
-        ? JSON.parse(match[0])
-        : JSON.parse(text.replace(/```json\n?|```/g, '').trim());
+      const cleaned = text.replace(/```json\n?|```/g, '').trim();
+      const match = cleaned.match(/\[[\s\S]*?\]/);
+      const parsed: unknown = JSON.parse(match ? match[0] : cleaned);
+      if (Array.isArray(parsed)) {
+        suggestions = parsed.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 3);
+      }
     } catch {
-      suggestions = text
-        .split('\n')
-        .map((s) => s.replace(/^[-*\d.]+\s*/, '').trim())
-        .filter((s) => s.length > 0)
-        .slice(0, 3);
+      suggestions = [];
     }
-    if (!Array.isArray(suggestions) || suggestions.length === 0) {
+    if (suggestions.length === 0) {
       suggestions = ['Sounds good!', 'Understood, on it.', 'Let me check that.'];
     }
 
     res.json({ suggestions });
   } catch (err) {
-    res.status(400).json({ error: getErrorMessage(err) });
+    sendAiError(res, err);
   }
 });
 
