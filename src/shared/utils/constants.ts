@@ -7,9 +7,7 @@ export const SERVER_URL: string =
   (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:4000');
 
 export const GOOGLE_CLIENT_ID: string =
-  process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ||
-  (typeof process !== 'undefined' && process.env?.VITE_GOOGLE_CLIENT_ID) ||
-  '';
+  process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || '';
 
 export const STORAGE_KEYS = {
   ACCESS_TOKEN: 'accessToken',

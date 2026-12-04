@@ -16,11 +16,8 @@ import { useNotifications } from '../../notifications/useNotifications';
 import useDM from '../../chat/hooks/useDM';
 import { formatBadgeCount } from '../../../shared/utils/dateUtils';
 import { useToast } from '../../../shared/context/ToastContext';
-import { API_BASE } from '../../../shared/utils/constants';
 import { api } from '../../../shared/utils/api';
 import NavRail from '../../../shared/components/NavRail';
-
-const API = API_BASE;
 
 export default function SettingsPage() {
   const { user, setUser, logout } = useAuth();
@@ -146,11 +143,7 @@ export default function SettingsPage() {
     }
     setUsernameStatus('checking');
     try {
-      const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : '';
-      const res = await fetch(`${API}/auth/check-username/${encodeURIComponent(value)}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
+      const { data } = await api.get(`/auth/check-username/${encodeURIComponent(value)}`);
       if (data.available) {
         setUsernameStatus('available');
         setUsernameMsg('Username is available');
@@ -181,24 +174,15 @@ export default function SettingsPage() {
     setProfileSuccess('');
     setProfileBusy(true);
     try {
-      const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : '';
-      const res = await fetch(`${API}/auth/profile`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update profile');
+      const { data } = await api.put('/auth/profile', body);
       setUser(data.user);
       setProfileSuccess(successMsg);
       if (showToast) showToast(successMsg, 'success');
       if (resetEditFn) resetEditFn();
     } catch (e: any) {
-      setProfileErr(e.message);
-      if (showToast) showToast(e.message, 'error');
+      const msg = e?.response?.data?.error || e?.message || 'Failed to update profile';
+      setProfileErr(msg);
+      if (showToast) showToast(msg, 'error');
     } finally {
       setProfileBusy(false);
       setSavingField(null);
@@ -430,21 +414,12 @@ export default function SettingsPage() {
   // Handlers for Notifications
   async function updateNotifSettings(payload: Record<string, any>) {
     try {
-      const token = typeof window !== 'undefined' ? localStorage.getItem('accessToken') : '';
-      const res = await fetch(`${API}/notifications/settings`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
+      const { data } = await api.put('/notifications/settings', payload);
       if (data.ok && data.user) {
         setUser(data.user);
       }
     } catch (e) {
-      console.error('Failed to update notification settings API:', e);
+      console.error('Failed to update notification settings:', e);
     }
   }
 
