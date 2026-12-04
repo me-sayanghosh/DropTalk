@@ -2,9 +2,14 @@
 
 import React, { useState, useRef, useEffect } from 'react';
 import { CircleDashed, Eye, Trash2 } from 'lucide-react';
-import { StatusStory, User } from '../../../types';
+import { Attachment, StatusStory, User } from '../../../types';
 import { api } from '../../../shared/utils/api';
 import { useToast } from '../../../shared/context/ToastContext';
+
+interface ApiErrorLike {
+  response?: { data?: { error?: string } };
+  message?: string;
+}
 
 interface WhatsAppStatusModalProps {
   currentUser: User;
@@ -12,7 +17,7 @@ interface WhatsAppStatusModalProps {
   onClose: () => void;
   onOpenStoryIndex: (index: number) => void;
   onRefreshFeed: () => Promise<void>;
-  onUploadFile?: (file: File) => Promise<any>;
+  onUploadFile?: (file: File) => Promise<Attachment | null>;
 }
 
 export const WhatsAppStatusModal: React.FC<WhatsAppStatusModalProps> = ({
@@ -29,16 +34,16 @@ export const WhatsAppStatusModal: React.FC<WhatsAppStatusModalProps> = ({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const myId = (currentUser.id || (currentUser as any)._id)?.toString();
+  const myId = (currentUser.id || currentUser._id)?.toString();
 
-  // Separate own statuses and contacts' statuses
   const myStatuses = statusStories.filter(
-    (s) => (s.user?.id || (s.user as any)?._id)?.toString() === myId
+    (s) => (s.user?.id || s.user?._id)?.toString() === myId
   );
   const contactStatuses = statusStories.filter(
-    (s) => (s.user?.id || (s.user as any)?._id)?.toString() !== myId
+    (s) => (s.user?.id || s.user?._id)?.toString() !== myId
   );
 
   useEffect(() => {
@@ -78,8 +83,9 @@ export const WhatsAppStatusModal: React.FC<WhatsAppStatusModalProps> = ({
       setPreviewUrl(null);
       setCaption('');
       await onRefreshFeed();
-    } catch (err: any) {
-      setError(err.response?.data?.error || err.message || 'Failed to post status');
+    } catch (err: unknown) {
+      const apiErr = err as ApiErrorLike;
+      setError(apiErr.response?.data?.error || apiErr.message || 'Failed to post status');
     } finally {
       setIsUploading(false);
     }
@@ -87,12 +93,17 @@ export const WhatsAppStatusModal: React.FC<WhatsAppStatusModalProps> = ({
 
   const handleDeleteStatus = async (statusId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!confirm('Delete this status update?')) return;
+    if (confirmDeleteId !== statusId) {
+      setConfirmDeleteId(statusId);
+      return;
+    }
+    setConfirmDeleteId(null);
     try {
       await api.delete(`/status/${statusId}`);
       await onRefreshFeed();
-    } catch (err: any) {
-      showToast(err.response?.data?.error || 'Failed to delete status', 'error');
+    } catch (err: unknown) {
+      const apiErr = err as ApiErrorLike;
+      showToast(apiErr.response?.data?.error || 'Failed to delete status', 'error');
     }
   };
 
@@ -189,10 +200,11 @@ export const WhatsAppStatusModal: React.FC<WhatsAppStatusModalProps> = ({
                       </span>
                       <button
                         onClick={(e) => handleDeleteStatus(s.id, e)}
-                        className="text-red-400 hover:text-red-300 text-xs px-1 inline-flex items-center"
-                        title="Delete update"
+                        className="text-red-400 hover:text-red-300 text-xs px-1 inline-flex items-center gap-1"
+                        title={confirmDeleteId === s.id ? 'Click again to confirm delete' : 'Delete update'}
                       >
                         <Trash2 size={13} />
+                        {confirmDeleteId === s.id && <span>Delete?</span>}
                       </button>
                     </div>
                   </div>
@@ -253,7 +265,7 @@ export const WhatsAppStatusModal: React.FC<WhatsAppStatusModalProps> = ({
             {contactStatuses.length > 0 ? (
               <div className="space-y-1 divide-y divide-[var(--wa-border,rgba(255,255,255,0.06))]">
                 {contactStatuses.map((s) => {
-                  const author: any = s.user || {};
+                  const author: Partial<User> = s.user || {};
                   const globalIdx = statusStories.findIndex((item) => item.id === s.id);
                   return (
                     <div

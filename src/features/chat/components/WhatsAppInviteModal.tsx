@@ -44,8 +44,9 @@ export const WhatsAppInviteModal: React.FC<WhatsAppInviteModalProps> = ({
       if (res.data?.inviteCode) {
         setInviteCode(res.data.inviteCode);
       }
-    } catch (err: any) {
-      setError(err.response?.data?.error || 'Failed to reset invite link');
+    } catch (err: unknown) {
+      const apiErr = err as { response?: { data?: { error?: string } } };
+      setError(apiErr.response?.data?.error || 'Failed to reset invite link');
     } finally {
       setRevoking(false);
     }

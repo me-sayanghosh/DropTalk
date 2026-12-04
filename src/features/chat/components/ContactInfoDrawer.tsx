@@ -185,8 +185,10 @@ export const ContactInfoDrawer: React.FC<ContactInfoDrawerProps> = ({
           {!isGroup && partner && (
             <button
               onClick={() => {
-                if (isBlocked) onUnblockUser?.(partner.id || (partner as any)._id);
-                else onBlockUser?.(partner.id || (partner as any)._id);
+                const partnerId = partner.id || partner._id || '';
+                if (!partnerId) return;
+                if (isBlocked) onUnblockUser?.(partnerId);
+                else onBlockUser?.(partnerId);
               }}
               className="w-full py-2.5 px-4 rounded bg-red-500/10 text-red-500 font-semibold text-xs hover:bg-red-500/20 transition-colors"
             >

@@ -6,14 +6,20 @@ import { api } from '../../../shared/utils';
 import PendingRequests from './PendingRequests';
 import { Room, RoomMember, User } from '../../../types';
 
+interface OnlineEntry {
+  id?: string;
+  _id?: string;
+  username?: string;
+}
+
 interface ChannelMembersPageProps {
   room: Room;
   members: RoomMember[];
-  online: User[];
+  online: OnlineEntry[];
   currentUserId?: string;
   onBack: () => void;
   onMemberUpdate?: () => void;
-  onOpenProfile?: (user: any) => void;
+  onOpenProfile?: (user: User) => void;
   onDMUser?: (userId: string, username?: string) => void;
 }
 
@@ -36,9 +42,10 @@ export default function ChannelMembersPage({
   const [searchQuery, setSearchQuery] = useState('');
   const [filterTab, setFilterTab] = useState<'all' | 'online' | 'mods'>('all');
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{ userId: string; ban: boolean } | null>(null);
 
   const onlineIds = useMemo(() => {
-    return new Set(online.map((u: any) => u.id || u._id));
+    return new Set(online.map((u) => u.id || u._id).filter((id): id is string => Boolean(id)));
   }, [online]);
 
   const selfMember = members.find((m) => m.user === currentUserId);
@@ -80,8 +87,11 @@ export default function ChannelMembersPage({
   }, [members, searchQuery, filterTab, onlineIds, currentUserId]);
 
   async function kick(userId: string, ban = false) {
-    const msg = ban ? 'Ban this member? They will not be able to rejoin.' : 'Kick this member from the channel?';
-    if (!confirm(msg)) return;
+    if (confirmAction?.userId !== userId || confirmAction.ban !== ban) {
+      setConfirmAction({ userId, ban });
+      return;
+    }
+    setConfirmAction(null);
     setActionBusy(userId);
     try {
       await api.post(`/rooms/${room.id}/members/${userId}/kick`, { ban });
@@ -232,9 +242,10 @@ export default function ChannelMembersPage({
             {filteredMembers.map((m) => {
               const isOnline = onlineIds.has(m.user);
               const myIdStr = currentUserId ? String(currentUserId) : '';
+              const memberUserObj = typeof m.user === 'object' && m.user !== null ? (m.user as { _id?: string; id?: string }) : null;
               const memberUserIdStr = m.user
-                ? typeof m.user === 'object'
-                  ? String((m.user as any)._id || (m.user as any).id)
+                ? memberUserObj
+                  ? String(memberUserObj._id || memberUserObj.id || '')
                   : String(m.user)
                 : '';
               const isSelf = !!(myIdStr && memberUserIdStr && myIdStr === memberUserIdStr);
@@ -249,7 +260,7 @@ export default function ChannelMembersPage({
                   <div className="cmp-avatar-wrap">
                     <div
                       className="cmp-avatar"
-                      onClick={() => onOpenProfile?.({ id: m.user, username: m.username })}
+                      onClick={() => onOpenProfile?.({ id: m.user, username: m.username || '' })}
                       title="View profile"
                     >
                       <span>{initial}</span>
@@ -268,7 +279,7 @@ export default function ChannelMembersPage({
                     <div className="cmp-name-row">
                       <span
                         className="cmp-username"
-                        onClick={() => onOpenProfile?.({ id: m.user, username: m.username })}
+                        onClick={() => onOpenProfile?.({ id: m.user, username: m.username || '' })}
                         title="View profile"
                       >
                         @{m.username || m.user.slice(0, 10)}
@@ -321,7 +332,7 @@ export default function ChannelMembersPage({
                     <button
                       type="button"
                       className="cmp-action-btn cmp-profile-btn"
-                      onClick={() => onOpenProfile?.({ id: m.user, username: m.username })}
+                      onClick={() => onOpenProfile?.({ id: m.user, username: m.username || '' })}
                       title="View user details"
                     >
                       Profile
@@ -366,18 +377,18 @@ export default function ChannelMembersPage({
                           className="cmp-mod-btn danger"
                           onClick={() => kick(m.user, false)}
                           disabled={actionBusy === m.user}
-                          title="Kick user"
+                          title={confirmAction?.userId === m.user && !confirmAction.ban ? 'Click again to confirm kick' : 'Kick user'}
                         >
-                          Kick
+                          {confirmAction?.userId === m.user && !confirmAction.ban ? 'Confirm Kick?' : 'Kick'}
                         </button>
                         <button
                           type="button"
                           className="cmp-mod-btn danger"
                           onClick={() => kick(m.user, true)}
                           disabled={actionBusy === m.user}
-                          title="Ban user"
+                          title={confirmAction?.userId === m.user && confirmAction.ban ? 'Click again to confirm ban' : 'Ban user'}
                         >
-                          Ban
+                          {confirmAction?.userId === m.user && confirmAction.ban ? 'Confirm Ban?' : 'Ban'}
                         </button>
                       </div>
                     )}

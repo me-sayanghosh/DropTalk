@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import { MessageSquarePlus } from 'lucide-react';
 import { api } from '../../../shared/utils/api';
-import { Room } from '../../../types';
+import { Room, User } from '../../../types';
 
 interface WhatsAppNewChatModalProps {
   currentUserId: string;
@@ -20,7 +20,7 @@ export const WhatsAppNewChatModal: React.FC<WhatsAppNewChatModalProps> = ({
 }) => {
   const [tab, setTab] = useState<'dm' | 'group'>('dm');
   const [search, setSearch] = useState('');
-  const [searchResults, setSearchResults] = useState<any[]>([]);
+  const [searchResults, setSearchResults] = useState<User[]>([]);
   const [loadingSearch, setLoadingSearch] = useState(false);
 
   // Group form state
@@ -41,8 +41,8 @@ export const WhatsAppNewChatModal: React.FC<WhatsAppNewChatModalProps> = ({
       try {
         setLoadingSearch(true);
         const res = await api.get(`/auth/users/search?q=${encodeURIComponent(q)}`);
-        const users = (res.data?.users || []).filter(
-          (u: any) => (u.id || u._id)?.toString() !== currentUserId.toString()
+        const users = ((res.data?.users || []) as User[]).filter(
+          (u) => (u.id || u._id)?.toString() !== currentUserId.toString()
         );
         setSearchResults(users);
       } catch (err) {
@@ -82,8 +82,9 @@ export const WhatsAppNewChatModal: React.FC<WhatsAppNewChatModalProps> = ({
         onGroupCreated(res.data.room);
         onClose();
       }
-    } catch (err: any) {
-      setError(err.response?.data?.error || 'Failed to create group');
+    } catch (err: unknown) {
+      const apiErr = err as { response?: { data?: { error?: string } } };
+      setError(apiErr.response?.data?.error || 'Failed to create group');
     } finally {
       setCreatingGroup(false);
     }

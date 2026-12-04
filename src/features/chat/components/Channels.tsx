@@ -2,6 +2,8 @@ import { useState, useEffect, useRef } from 'react';
 import { Pin, Heart, BellOff } from 'lucide-react';
 import { formatBadgeCount, formatCardTime } from '../../../shared/utils/dateUtils';
 import { ChannelSkeleton } from '../../../shared/components/ui/SkeletonLoaders';
+import { Room } from '../../../types';
+import { MentionAlert } from '../hooks/useChat';
 
 const ROOM_TYPES = [
   {
@@ -59,11 +61,30 @@ function usePersistedState<T>(key: string, fallback: T): [T, React.Dispatch<Reac
   return [value, setValue];
 }
 
+interface ChannelsProps {
+  rooms: Room[];
+  current: Room | null;
+  onSelect?: (room: Room) => void;
+  onLeave?: (roomId: string) => void;
+  onRequestJoin?: (room: Room) => void;
+  memberRooms?: Set<string>;
+  pendingRooms?: Set<string>;
+  onOpenCreate?: () => void;
+  onOpenSearch?: () => void;
+  onOpenNotifications?: () => void;
+  unreadNotifCount?: number;
+  unreadCounts?: Record<string, number>;
+  mentionAlerts?: MentionAlert[];
+  onMarkAsRead?: (roomId: string) => void;
+  onClearChat?: (roomId: string) => void;
+  loading?: boolean;
+}
+
 export default function Channels({
   rooms, current, onSelect, onLeave, onRequestJoin,
   memberRooms, pendingRooms, onOpenCreate, onOpenSearch, onOpenNotifications, unreadNotifCount = 0, unreadCounts, mentionAlerts,
   onMarkAsRead, onClearChat, loading = false,
-}: any) {
+}: ChannelsProps) {
   const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
   const [activeMenuRoomId, setActiveMenuRoomId] = useState<string | null>(null);
   const [showAddToListRoomId, setShowAddToListRoomId] = useState<string | null>(null);
@@ -125,33 +146,32 @@ export default function Channels({
     setActiveMenuRoomId(null);
   }
 
-  function handleMarkAsRead(roomId, e) {
+  function handleMarkAsRead(roomId: string, e?: React.MouseEvent) {
     e?.stopPropagation();
     onMarkAsRead?.(roomId);
     setActiveMenuRoomId(null);
   }
 
-  function handleClearChat(roomId, e) {
+  function handleClearChat(roomId: string, e?: React.MouseEvent) {
     e?.stopPropagation();
     onClearChat?.(roomId);
     setActiveMenuRoomId(null);
   }
 
-  function handleExitGroup(roomId, e) {
+  function handleExitGroup(roomId: string, e?: React.MouseEvent) {
     e?.stopPropagation();
     onLeave?.(roomId);
     setActiveMenuRoomId(null);
   }
 
-  // Group rooms into categories
-  const categoriesMap = {};
+  const categoriesMap: Record<string, Room[]> = {};
 
   rooms.forEach((r) => {
     const isArchived = archivedRoomIds.includes(r.id);
     const isPinned = pinnedRoomIds.includes(r.id);
     const isFav = favouriteRoomIds.includes(r.id);
 
-    let cat;
+    let cat: string;
     if (isArchived) {
       cat = 'Archived';
     } else if (isPinned) {
@@ -168,7 +188,7 @@ export default function Channels({
 
   const categories = Object.keys(categoriesMap);
 
-  function renderRoom(room) {
+  function renderRoom(room: Room) {
     const typeObj = ROOM_TYPES.find((t) => t.id === (room.type || 'public')) || ROOM_TYPES[0];
     const isMember = memberRooms?.has(room.id);
     const isPending = pendingRooms?.has(room.id);

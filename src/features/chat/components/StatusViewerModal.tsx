@@ -30,6 +30,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
   const [isPaused, setIsPaused] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [showViewersSheet, setShowViewersSheet] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const durationMs = 5000;
   const intervalStepMs = 50;
@@ -98,12 +99,12 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
   if (!isOpen || !currentStatus) return null;
 
   const isOwnStatus =
-    (currentStatus.user?.id || (currentStatus.user as any)?._id)?.toString() === currentUserId;
+    (currentStatus.user?.id || currentStatus.user?._id)?.toString() === currentUserId;
 
   const handleSendReply = (e: React.FormEvent) => {
     e.preventDefault();
     if (!replyText.trim() || !onReplyToStatus) return;
-    const partnerId = (currentStatus.user?.id || (currentStatus.user as any)?._id)?.toString();
+    const partnerId = (currentStatus.user?.id || currentStatus.user?._id)?.toString();
     if (partnerId) {
       onReplyToStatus(partnerId, `Replying to status: "${currentStatus.caption || 'Photo'}"\n\n${replyText.trim()}`);
       setReplyText('');
@@ -168,14 +169,18 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
               <button
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (confirm('Delete this status update?')) {
-                    onDeleteStatus(currentStatus.id);
+                  if (!confirmDelete) {
+                    setConfirmDelete(true);
+                    return;
                   }
+                  setConfirmDelete(false);
+                  onDeleteStatus(currentStatus.id);
                 }}
-                className="wa-icon-btn text-red-400 hover:bg-red-500/20"
-                title="Delete update"
+                className="wa-icon-btn text-red-400 hover:bg-red-500/20 flex items-center gap-1 text-xs"
+                title={confirmDelete ? 'Click again to confirm delete' : 'Delete update'}
               >
                 <Trash2 size={16} />
+                {confirmDelete && <span>Delete?</span>}
               </button>
             )}
             <button onClick={onClose} className="wa-icon-btn text-white hover:bg-white/20" title="Close (Esc)">
