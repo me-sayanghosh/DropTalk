@@ -1,18 +1,28 @@
 'use client';
 
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef } from 'react';
 import { Image as ImageIcon, FileText, MapPin } from 'lucide-react';
 import useAudioRecorder from '../hooks/useAudioRecorder';
 import { useToast } from '../../../shared/context/ToastContext';
+import { formatClockDuration } from '../../../shared/utils/dateUtils';
+import type { Attachment, Message } from '../../../types';
+import type { ChatLocation, VoiceNoteMeta } from '../hooks/useChat';
+import type { ReplyToInfo } from './MessageList';
 
 interface WhatsAppComposerProps {
-  onSendMessage: (text: string, attachments?: any[], location?: any, isVoiceNote?: boolean, voiceMeta?: any) => void;
+  onSendMessage: (
+    text: string,
+    attachments?: Attachment[],
+    location?: ChatLocation,
+    isVoiceNote?: boolean,
+    voiceMeta?: VoiceNoteMeta,
+  ) => void;
   onTyping?: () => void;
-  replyToMessage?: any;
+  replyToMessage?: Message | ReplyToInfo | null;
   onClearReply?: () => void;
   disabled?: boolean;
   disabledNotice?: string;
-  onUploadFile?: (file: File) => Promise<any>;
+  onUploadFile?: (file: File) => Promise<Attachment | null>;
 }
 
 export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
@@ -28,7 +38,7 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
   const [text, setText] = useState('');
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
-  const [attachments, setAttachments] = useState<any[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [isUploading, setIsUploading] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -79,20 +89,19 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
     }
   };
 
-  const handleFileUpload = async (files: FileList | null) => {
+  const handleFileUpload = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0 || !onUploadFile) return;
     setIsUploading(true);
     setShowAttachMenu(false);
     try {
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
+      for (const file of Array.from(files)) {
         const uploaded = await onUploadFile(file);
         if (uploaded) {
           setAttachments((prev) => [...prev, uploaded]);
         }
       }
-    } catch (err: any) {
-      console.error('[composer] upload failed:', err.message);
+    } catch (err) {
+      console.error('[composer] upload failed:', err instanceof Error ? err.message : err);
     } finally {
       setIsUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -100,7 +109,6 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
     }
   };
 
-  // Clipboard paste handling (Ctrl+V / Cmd+V images)
   const handlePaste = (e: React.ClipboardEvent) => {
     const items = e.clipboardData?.items;
     if (!items || !onUploadFile) return;
@@ -110,7 +118,7 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
         const file = items[i].getAsFile();
         if (file) {
           e.preventDefault();
-          handleFileUpload({ 0: file, length: 1, item: () => file } as any);
+          handleFileUpload([file]);
           break;
         }
       }
@@ -162,18 +170,14 @@ export const WhatsAppComposer: React.FC<WhatsAppComposerProps> = ({
           }
         );
       }
-    } catch (err: any) {
-      console.error('[composer] voice upload failed:', err.message);
+    } catch (err) {
+      console.error('[composer] voice upload failed:', err instanceof Error ? err.message : err);
     } finally {
       setIsUploading(false);
     }
   };
 
-  const formatSecs = (sec: number) => {
-    const m = Math.floor(sec / 60);
-    const s = Math.floor(sec % 60);
-    return `${m}:${s < 10 ? '0' : ''}${s}`;
-  };
+  const formatSecs = formatClockDuration;
 
   if (disabled) {
     return (

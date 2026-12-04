@@ -5,18 +5,47 @@ import { getMediaUrl, getSocket } from '../../../shared/utils';
 import { api } from '../../../shared/utils/api';
 import MessageStatusTick from './MessageStatusTick';
 import VoiceNoteBubble from './VoiceNoteBubble';
+import type { Attachment, Message, Room, User } from '../../../types';
 
-export default function DMChat({ room, messages, userId, onAccept, onRemove, onSend, loading, onStartCall, onBack }) {
+interface DMChatProps {
+  room: Room | null;
+  messages: Message[];
+  userId?: string;
+  onAccept?: (roomId: string) => void;
+  onRemove?: (roomId: string) => void;
+  onSend: (text: string, attachments?: Attachment[]) => void;
+  loading?: boolean;
+  onStartCall?: (userId: string | undefined, roomId: string | null, withVideo: boolean, partner?: User) => void;
+  onBack?: () => void;
+}
+
+interface DMTypingPayload {
+  roomId: string;
+  userId?: string;
+  user?: { id?: string };
+}
+
+export default function DMChat({
+  room,
+  messages,
+  userId,
+  onAccept,
+  onRemove,
+  onSend,
+  loading,
+  onStartCall,
+  onBack,
+}: DMChatProps) {
   const [text, setText] = useState('');
-  const [attachments, setAttachments] = useState<any[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [partnerTyping, setPartnerTyping] = useState(false);
-  const inputRef = useRef(null);
-  const containerRef = useRef(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const isTypingRef = useRef(false);
-  const typingTimerRef = useRef<any>(null);
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isPending = room?.dmStatus === 'pending';
   const isInitiator = room?.dmInitiator === userId;
@@ -33,13 +62,13 @@ export default function DMChat({ room, messages, userId, onAccept, onRemove, onS
     const socket = getSocket();
     if (!socket || !room?.id) return;
 
-    function onTyping(data: any) {
-      if (data.roomId === room.id && (data.user?.id !== userId && data.userId !== userId)) {
+    function onTyping(data: DMTypingPayload) {
+      if (data.roomId === room!.id && data.user?.id !== userId && data.userId !== userId) {
         setPartnerTyping(true);
       }
     }
-    function onStoppedTyping(data: any) {
-      if (data.roomId === room.id && (data.userId !== userId && data.user?.id !== userId)) {
+    function onStoppedTyping(data: DMTypingPayload) {
+      if (data.roomId === room!.id && data.userId !== userId && data.user?.id !== userId) {
         setPartnerTyping(false);
       }
     }
@@ -162,13 +191,15 @@ export default function DMChat({ room, messages, userId, onAccept, onRemove, onS
     );
   }
 
-  const partnerName =
-    room.partner?.username ||
-    messages.find((m) => {
-      const sId = m.senderId ? String(m.senderId) : m.sender?._id ? String(m.sender._id) : m.sender?.id ? String(m.sender.id) : '';
-      return sId && sId !== String(userId);
-    })?.sender?.username ||
-    'User';
+  const partnerMsg = messages.find((m) => {
+    const senderObj = typeof m.sender === 'object' && m.sender !== null ? m.sender : null;
+    const sId = m.senderId ? String(m.senderId) : senderObj?._id ? String(senderObj._id) : senderObj?.id ? String(senderObj.id) : '';
+    return sId && sId !== String(userId);
+  });
+  const partnerMsgUsername =
+    partnerMsg?.senderUsername ||
+    (partnerMsg && typeof partnerMsg.sender === 'object' ? partnerMsg.sender?.username : undefined);
+  const partnerName = room.partner?.username || partnerMsgUsername || 'User';
 
   return (
     <div className="dm-chat">
@@ -281,12 +312,15 @@ export default function DMChat({ room, messages, userId, onAccept, onRemove, onS
               showDateSep = true;
             }
             const myIdStr = userId ? String(userId) : '';
+            const senderObj = typeof m.sender === 'object' && m.sender !== null ? m.sender : null;
             const senderIdStr = m.senderId
               ? String(m.senderId)
-              : m.sender?._id
-              ? String(m.sender._id)
-              : m.sender?.id
-              ? String(m.sender.id)
+              : senderObj?._id
+              ? String(senderObj._id)
+              : senderObj?.id
+              ? String(senderObj.id)
+              : typeof m.sender === 'string'
+              ? m.sender
               : '';
             const mine = !!(myIdStr && senderIdStr && myIdStr === senderIdStr);
             return (
@@ -316,7 +350,7 @@ export default function DMChat({ room, messages, userId, onAccept, onRemove, onS
                       <div className="msg-attachments">
                         {m.attachments.map((att, idx) => {
                           const fullUrl = getMediaUrl(att.url);
-                          const attKey = att.url || att._id || `att-${idx}`;
+                          const attKey = att.url || `att-${idx}`;
                           return att.fileType === 'image' ? (
                             <img key={attKey} src={fullUrl} alt={att.filename || 'attachment'} className="dm-att-img" />
                           ) : (

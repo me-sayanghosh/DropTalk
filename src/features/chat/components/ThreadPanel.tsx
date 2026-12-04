@@ -1,14 +1,24 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, type FormEvent } from 'react';
 import { api, getSocket } from '../../../shared/utils';
 import { getRoomKey, encryptText, decryptText } from '../../../shared/utils/crypto';
+import { formatMessageTime } from '../../../shared/utils/dateUtils';
+import type { Message, Reaction } from '../../../types';
 
-export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, onClose }) {
-  const [replies, setReplies] = useState([]);
+interface ThreadPanelProps {
+  parentMessage: Message | null;
+  roomId: string;
+  meId?: string;
+  isPrivate?: boolean;
+  onClose?: () => void;
+}
+
+export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, onClose }: ThreadPanelProps) {
+  const [replies, setReplies] = useState<Message[]>([]);
   const [text, setText] = useState('');
-  const ref = useRef(null);
-  const [decryptedReplies, setDecryptedReplies] = useState({});
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [decryptedReplies, setDecryptedReplies] = useState<Record<string, string>>({});
 
-  async function maybeDecryptReply(msg) {
+  async function maybeDecryptReply(msg: Message) {
     if (!isPrivate || !msg.text || msg.deleted) return;
     const aesKey = getRoomKey(roomId);
     if (!aesKey) return;
@@ -22,7 +32,8 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
 
   useEffect(() => {
     if (!parentMessage) return;
-    api.get(`/rooms/${roomId}/messages/${parentMessage.id}/replies`)
+    api
+      .get<{ replies?: Message[] }>(`/rooms/${roomId}/messages/${parentMessage.id}/replies`)
       .then((r) => {
         const fetched = r.data.replies || [];
         setReplies(fetched);
@@ -48,7 +59,7 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
     const socket = getSocket();
     if (!socket) return;
 
-    function onThreadReply({ parentMessageId, reply }) {
+    function onThreadReply({ parentMessageId, reply }: { parentMessageId: string; reply: Message }) {
       if (parentMessageId === parentMessage?.id) {
         setReplies((prev) => {
           if (prev.some((m) => m.id === reply.id)) return prev;
@@ -57,23 +68,17 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
         maybeDecryptReply(reply);
       }
     }
-    function onMessageDeleted({ messageId }) {
-      setReplies((prev) => prev.map((m) =>
-        m.id === messageId ? { ...m, deleted: true, text: '' } : m
-      ));
+    function onMessageDeleted({ messageId }: { messageId: string }) {
+      setReplies((prev) => prev.map((m) => (m.id === messageId ? { ...m, deleted: true, text: '' } : m)));
     }
-    function onMessageEdited({ messageId, text, edited, editedAt }: any) {
-      setReplies((prev) => prev.map((m) =>
-        m.id === messageId ? { ...m, text, edited, editedAt } : m
-      ));
+    function onMessageEdited({ messageId, text, edited, editedAt }: { messageId: string; text: string; edited: boolean; editedAt: string }) {
+      setReplies((prev) => prev.map((m) => (m.id === messageId ? { ...m, text, edited, editedAt } : m)));
     }
-    function onMessageDeletedForMe({ messageId }: any) {
+    function onMessageDeletedForMe({ messageId }: { messageId: string }) {
       setReplies((prev) => prev.filter((m) => m.id !== messageId));
     }
-    function onMessageReaction({ messageId, reactions }: any) {
-      setReplies((prev) => prev.map((m) =>
-        m.id === messageId ? { ...m, reactions } : m
-      ));
+    function onMessageReaction({ messageId, reactions }: { messageId: string; reactions: Reaction[] }) {
+      setReplies((prev) => prev.map((m) => (m.id === messageId ? { ...m, reactions } : m)));
     }
 
     socket.on('message:thread-reply', onThreadReply);
@@ -90,15 +95,16 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
     };
   }, [parentMessage]);
 
-  async function sendReply(e) {
+  async function sendReply(e: FormEvent) {
     e.preventDefault();
     const t = text.trim();
     if (!t || !parentMessage) return;
 
     let textToSend = t;
-    if (isPrivate && getRoomKey(roomId)) {
+    const roomKey = getRoomKey(roomId);
+    if (isPrivate && roomKey) {
       try {
-        textToSend = await encryptText(getRoomKey(roomId), t);
+        textToSend = await encryptText(roomKey, t);
       } catch (err) {
         console.error('thread encrypt failed:', err);
         return;
@@ -117,14 +123,14 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
       });
     } else {
       try {
-        const res = await api.post(`/rooms/${roomId}/messages`, {
+        const res = await api.post<{ message?: Message }>(`/rooms/${roomId}/messages`, {
           text: textToSend,
           parentMessage: parentMessage.id,
           parentMessageId: parentMessage.id,
           clientMsgId,
         });
         if (res.data?.message) {
-          setReplies((prev) => [...prev, res.data.message]);
+          setReplies((prev) => [...prev, res.data.message!]);
           maybeDecryptReply(res.data.message);
         }
       } catch (err) {
@@ -137,6 +143,10 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
 
   if (!parentMessage) return null;
 
+  const parentSender =
+    (typeof parentMessage.sender === 'object' ? parentMessage.sender?.username : parentMessage.senderUsername) ||
+    'unknown';
+
   return (
     <aside className="thread-panel">
       <div className="thread-header">
@@ -145,8 +155,8 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
       </div>
       <div className="thread-parent">
         <div className="thread-parent-who">
-          {parentMessage.sender?.username || 'unknown'}
-          <span className="when">{new Date(parentMessage.createdAt).toLocaleTimeString()}</span>
+          {parentSender}
+          <span className="when">{formatMessageTime(parentMessage.createdAt)}</span>
         </div>
         <div className="thread-parent-text">{parentMessage.text}</div>
       </div>
@@ -154,7 +164,7 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
         {replies.length === 0 && <div className="empty">No replies yet.</div>}
         {replies.map((m) => {
           const mine = m.senderId === meId;
-          const who = m.sender?.username || 'unknown';
+          const who = (typeof m.sender === 'object' ? m.sender?.username : m.senderUsername) || 'unknown';
           if (m.deleted) {
             return (
               <div key={m.id} className="msg deleted">
@@ -166,7 +176,7 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
             <div key={m.id} className={`msg ${mine ? 'me' : ''}`}>
               <div className="who">
                 {who}
-                <span className="when">{new Date(m.createdAt).toLocaleTimeString()}</span>
+                <span className="when">{formatMessageTime(m.createdAt)}</span>
               </div>
               <div className="msg-text">{decryptedReplies[m.id] || m.text}</div>
             </div>

@@ -1,6 +1,23 @@
 import { useState, useRef, useEffect } from 'react';
 import { Clock, Film, Music, FileText } from 'lucide-react';
 import { api, getMediaUrl } from '../../../shared/utils';
+import type { Attachment, Message } from '../../../types';
+import type { ReplyToInfo } from './MessageList';
+
+interface MessageInputProps {
+  value?: string;
+  onSend: (text: string, attachments?: Attachment[]) => void;
+  onTyping?: () => void;
+  onTextChange?: (text: string) => void;
+  replyTo?: ReplyToInfo | Message | null;
+  onClearReply?: () => void;
+  membersMap?: Record<string, string>;
+  slowMode?: number;
+  editingMessage?: Message | null;
+  onSaveEdit?: (id: string, text: string) => void;
+  onCancelEdit?: () => void;
+  onEditLastMessage?: () => void;
+}
 
 export default function MessageInput({
   value,
@@ -15,36 +32,25 @@ export default function MessageInput({
   onSaveEdit,
   onCancelEdit,
   onEditLastMessage,
-}: {
-  value?: string;
-  onSend: (text: string, attachments?: any[]) => void;
-  onTyping?: () => void;
-  onTextChange?: (text: string) => void;
-  replyTo?: any;
-  onClearReply?: () => void;
-  membersMap?: Record<string, string>;
-  slowMode?: number;
-  editingMessage?: any;
-  onSaveEdit?: (id: string, text: string) => void;
-  onCancelEdit?: () => void;
-  onEditLastMessage?: () => void;
-}) {
+}: MessageInputProps) {
   const [text, setText] = useState(value || '');
-  const [mentionQuery, setMentionQuery] = useState(null); // string after @ or null
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
-  const [attachments, setAttachments] = useState([]); // [{ url, filename, fileType, mimeType, size }]
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadErr, setUploadErr] = useState('');
   const [coolDown, setCoolDown] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
 
-  const inputRef = useRef(null);
-  const fileInputRef = useRef(null);
-  const imageInputRef = useRef(null);
-  const timerRef = useRef(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Build members list from membersMap: { id: username }
-  const membersList = Object.entries(membersMap || {}).map(([id, username]) => ({ id, username: username as string }));
+  const membersList = Object.entries(membersMap || {}).map(([id, username]) => ({
+    id,
+    username,
+  }));
 
   // Filtered members matching the current @query
   const mentionMatches = mentionQuery !== null
@@ -330,7 +336,12 @@ export default function MessageInput({
         <div className="composer-reply-quote">
           <div className="composer-reply-info">
             <span className="composer-reply-label">Replying to</span>
-            <span className="composer-reply-name">{membersMap?.[replyTo.senderId] || replyTo.sender?.username || 'unknown'}</span>
+            <span className="composer-reply-name">
+              {('senderId' in replyTo && replyTo.senderId && membersMap?.[replyTo.senderId]) ||
+                ('sender' in replyTo && typeof replyTo.sender === 'object' && replyTo.sender?.username) ||
+                ('senderUsername' in replyTo && replyTo.senderUsername) ||
+                'unknown'}
+            </span>
           </div>
           <span className="composer-reply-text">{replyTo.text?.substring(0, 80) || '...'}</span>
           <button type="button" className="composer-reply-close" onClick={onClearReply} title="Cancel reply">
