@@ -1,7 +1,37 @@
 import { useState, useEffect, useRef } from 'react';
 import { Video, Phone, Clock } from 'lucide-react';
 import { formatClockDuration } from '../../../shared/utils/dateUtils';
-import type { RemotePeer } from '../hooks/useWebRTC';
+import type { CallerInfo, RemotePeer } from '../hooks/useWebRTC';
+
+export interface CallOverlayProps {
+  callState: 'idle' | 'calling' | 'incoming' | 'connected';
+  callerInfo: CallerInfo | null;
+  callDuration?: number;
+  localStream: MediaStream | null;
+  remoteStream: MediaStream | null;
+  remotePeers?: RemotePeer[];
+  isMuted: boolean;
+  isVideoOff: boolean;
+  isScreenSharing: boolean;
+  callError?: string;
+  onClearCallError?: () => void;
+  onAccept: () => void;
+  onReject: () => void;
+  onEndCall?: () => void;
+  onEnd?: () => void;
+  onToggleMute: () => void;
+  onToggleVideo: () => void;
+  onToggleScreenShare: () => void;
+}
+
+interface FullscreenDivElement extends HTMLDivElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+interface WebkitDocument extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
 
 function PeerMediaTile({
   peer,
@@ -100,7 +130,7 @@ export default function CallOverlay({
   onToggleMute,
   onToggleVideo,
   onToggleScreenShare,
-}: any) {
+}: CallOverlayProps) {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -145,20 +175,21 @@ export default function CallOverlay({
 
   function toggleFullscreen() {
     if (!containerRef.current) return;
-    const el = containerRef.current as any;
-    if (!document.fullscreenElement && !(document as any).webkitFullscreenElement) {
+    const el = containerRef.current as FullscreenDivElement;
+    const doc = document as WebkitDocument;
+    if (!doc.fullscreenElement && !doc.webkitFullscreenElement) {
       if (el.requestFullscreen) {
-        el.requestFullscreen().catch((err: any) => console.warn('Fullscreen error:', err));
+        el.requestFullscreen().catch((err: unknown) => console.warn('Fullscreen error:', err));
         setIsFullscreen(true);
       } else if (el.webkitRequestFullscreen) {
         el.webkitRequestFullscreen();
         setIsFullscreen(true);
       }
     } else {
-      if (document.exitFullscreen) {
-        document.exitFullscreen().catch(() => {});
-      } else if ((document as any).webkitExitFullscreen) {
-        (document as any).webkitExitFullscreen();
+      if (doc.exitFullscreen) {
+        doc.exitFullscreen().catch(() => {});
+      } else if (doc.webkitExitFullscreen) {
+        doc.webkitExitFullscreen();
       }
       setIsFullscreen(false);
     }

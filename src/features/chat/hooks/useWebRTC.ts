@@ -53,6 +53,16 @@ export interface RemotePeer {
   connectionState: string;
 }
 
+export interface CallParticipantMeta {
+  userId: string;
+  username?: string;
+  name?: string;
+  profileImage?: string | null;
+  socketId?: string | null;
+  isMuted?: boolean;
+  isVideoOff?: boolean;
+}
+
 export interface ActiveRoomCallInfo {
   callId: string;
   roomId: string;
@@ -60,7 +70,72 @@ export interface ActiveRoomCallInfo {
   isVideo: boolean;
   initiatorId: string;
   participantCount: number;
-  participants?: any[];
+  participants?: CallParticipantMeta[];
+}
+
+type MemberLookupEntry = string | (Partial<User> & { user?: string });
+
+interface SignalingAck {
+  ok?: boolean;
+  error?: string;
+  callId?: string;
+  roomName?: string;
+  isGroup?: boolean;
+  calls?: ActiveRoomCallInfo[];
+}
+
+interface IncomingCallPayload {
+  callId?: string;
+  fromUserId: string;
+  fromUsername?: string;
+  profileImage?: string | null;
+  roomId?: string;
+  roomName?: string | null;
+  isVideo?: boolean;
+  isGroup?: boolean;
+}
+
+interface CallParticipantsPayload {
+  callId?: string;
+  roomId?: string;
+  roomName?: string;
+  isVideo?: boolean;
+  participants?: CallParticipantMeta[];
+}
+
+interface ParticipantJoinedPayload {
+  callId?: string;
+  roomId?: string;
+  participant?: CallParticipantMeta;
+}
+
+interface CallAcceptedPayload {
+  acceptedBy: string;
+  acceptedSocketId?: string;
+  acceptedUsername?: string;
+  profileImage?: string | null;
+  roomId?: string;
+  callId?: string;
+}
+
+interface OfferPayload {
+  fromUserId: string;
+  fromSocketId?: string;
+  fromUsername?: string;
+  profileImage?: string | null;
+  roomId?: string;
+  callId?: string;
+  offer: RTCSessionDescriptionInit;
+}
+
+interface AnswerPayload {
+  fromUserId: string;
+  answer: RTCSessionDescriptionInit;
+}
+
+interface IceCandidatePayload {
+  fromUserId: string;
+  candidate: RTCIceCandidateInit;
 }
 
 interface PeerEntry {
@@ -80,7 +155,7 @@ interface PeerEntry {
 
 export function useWebRTC(
   user?: User | null,
-  membersMap: Record<string, any> = {},
+  membersMap: Record<string, MemberLookupEntry> = {},
   onCallEnd?: (details: {
     receiverId?: string;
     roomId?: string;
@@ -275,8 +350,8 @@ export function useWebRTC(
       setIsVideoOff(!video || stream.getVideoTracks().length === 0);
       setIsMuted(stream.getAudioTracks().length === 0);
       return stream;
-    } catch (err: any) {
-      console.warn('[useWebRTC] Media access warning:', err.message);
+    } catch (err) {
+      console.warn('[useWebRTC] Media access warning:', err instanceof Error ? err.message : err);
       if (video) {
         try {
           const audioOnlyStream = await navigator.mediaDevices.getUserMedia({
@@ -325,8 +400,8 @@ export function useWebRTC(
     for (const candidate of combined) {
       try {
         await entry.pc.addIceCandidate(new RTCIceCandidate(candidate));
-      } catch (err: any) {
-        console.warn('[useWebRTC] ICE candidate flush warning:', err?.message || err);
+      } catch (err) {
+        console.warn('[useWebRTC] ICE candidate flush warning:', err instanceof Error ? err.message : err);
       }
     }
   }, []);
@@ -601,7 +676,7 @@ export function useWebRTC(
       return;
     }
 
-    socket.emit('webrtc:call-initiate', { targetUserId: cleanTargetId, roomId, isVideo }, (res: any) => {
+    socket.emit('webrtc:call-initiate', { targetUserId: cleanTargetId, roomId, isVideo }, (res: SignalingAck) => {
       if (!res?.ok) {
         console.error('Failed to initiate call:', res?.error);
         setCallError(res?.error || 'Failed to initiate call.');
@@ -668,12 +743,12 @@ export function useWebRTC(
         isMuted: !stream || stream.getAudioTracks().length === 0,
         isVideoOff: !isVideo || !stream || stream.getVideoTracks().length === 0,
       },
-      (res: any) => {
+      (res: SignalingAck) => {
         if (!res?.ok) {
           setCallError(res?.error || 'Could not join group call.');
           endCall(false);
         }
-      }
+      },
     );
   }, [activeRoomCalls, getMedia, endCall]);
 
@@ -717,12 +792,12 @@ export function useWebRTC(
         isMuted: !stream || stream.getAudioTracks().length === 0,
         isVideoOff: !isVideo || !stream || stream.getVideoTracks().length === 0,
       },
-      (res: any) => {
+      (res: SignalingAck) => {
         if (res && !res.ok) {
           setCallError(res.error || 'Call is no longer active.');
           endCall(false);
         }
-      }
+      },
     );
   }, [getMedia, ensurePeerConnection, endCall]);
 
@@ -857,7 +932,7 @@ export function useWebRTC(
     const socket = activeSocket;
     if (!socket) return;
 
-    socket.emit('webrtc:active-calls', {}, (resp: any) => {
+    socket.emit('webrtc:active-calls', {}, (resp: SignalingAck) => {
       if (resp?.ok && Array.isArray(resp.calls)) {
         const next: Record<string, ActiveRoomCallInfo> = {};
         for (const c of resp.calls) {
@@ -867,7 +942,7 @@ export function useWebRTC(
       }
     });
 
-    const onIncoming = (info: any) => {
+    const onIncoming = (info: IncomingCallPayload) => {
       if (callStateRef.current !== 'idle') return;
       const userMeta = membersMapRef.current?.[info.fromUserId];
       const metaName = typeof userMeta === 'string' ? userMeta : userMeta?.name || userMeta?.username;
@@ -887,11 +962,11 @@ export function useWebRTC(
           : `Incoming ${info.isVideo ? 'Video' : 'Voice'} Call`,
         {
           body: `${enriched.fromUsername} is calling${info.isGroup && info.roomName ? ` in #${info.roomName}` : ''}`,
-        }
+        },
       );
     };
 
-    const onHandled = ({ callId, roomId }: any) => {
+    const onHandled = ({ callId, roomId }: { callId?: string; roomId?: string }) => {
       if (callStateRef.current === 'incoming') {
         const current = callerInfoRef.current;
         if (!callId || current?.callId === callId || (roomId && current?.roomId === roomId)) {
@@ -908,7 +983,7 @@ export function useWebRTC(
       }));
     };
 
-    const onRoomCallEnded = ({ callId, roomId }: any) => {
+    const onRoomCallEnded = ({ callId, roomId }: { callId?: string; roomId?: string }) => {
       if (roomId) {
         setActiveRoomCalls((prev) => {
           const next = { ...prev };
@@ -924,7 +999,7 @@ export function useWebRTC(
       }
     };
 
-    const onCallParticipants = async ({ callId, roomId, roomName, isVideo, participants }: any) => {
+    const onCallParticipants = async ({ callId, roomId, roomName, isVideo, participants }: CallParticipantsPayload) => {
       if (peerTargetRef.current) {
         peerTargetRef.current.callId = callId || peerTargetRef.current.callId;
       }
@@ -937,7 +1012,7 @@ export function useWebRTC(
               isVideo: typeof isVideo === 'boolean' ? isVideo : prev.isVideo,
               isGroup: true,
             }
-          : prev
+          : prev,
       );
 
       for (const p of participants || []) {
@@ -954,7 +1029,7 @@ export function useWebRTC(
       }
     };
 
-    const onParticipantJoined = async ({ callId, roomId, participant }: any) => {
+    const onParticipantJoined = async ({ callId, roomId, participant }: ParticipantJoinedPayload) => {
       if (!participant?.userId || participant.userId === userRef.current?.id) return;
       if (callStateRef.current === 'idle') return;
       await ensurePeerConnection(participant.userId, {
@@ -968,7 +1043,7 @@ export function useWebRTC(
       });
     };
 
-    const onParticipantLeft = ({ userId }: any) => {
+    const onParticipantLeft = ({ userId }: { userId?: string }) => {
       if (!userId) return;
       closePeerConnection(userId);
     };
@@ -980,7 +1055,7 @@ export function useWebRTC(
       profileImage,
       roomId,
       callId,
-    }: any) => {
+    }: CallAcceptedPayload) => {
       if (callStateRef.current !== 'calling') return;
       connectedAtRef.current = Date.now();
       setCallState('connected');
@@ -1010,7 +1085,7 @@ export function useWebRTC(
       roomId,
       callId,
       offer,
-    }: any) => {
+    }: OfferPayload) => {
       if (!offer || !fromUserId || callStateRef.current === 'idle') return;
       const entry = await ensurePeerConnection(fromUserId, {
         username: fromUsername,
@@ -1043,7 +1118,7 @@ export function useWebRTC(
       }
     };
 
-    const onAnswer = async ({ fromUserId, answer }: any) => {
+    const onAnswer = async ({ fromUserId, answer }: AnswerPayload) => {
       if (!answer || !fromUserId) return;
       const entry = peersRef.current.get(fromUserId);
       if (!entry?.pc) return;
@@ -1057,7 +1132,7 @@ export function useWebRTC(
       }
     };
 
-    const onIceCandidate = async ({ fromUserId, candidate }: any) => {
+    const onIceCandidate = async ({ fromUserId, candidate }: IceCandidatePayload) => {
       if (!candidate || !fromUserId) return;
       const entry = peersRef.current.get(fromUserId);
       if (!entry?.pc || !entry.pc.remoteDescription) {
@@ -1075,7 +1150,7 @@ export function useWebRTC(
       }
     };
 
-    const onMediaState = ({ userId, isMuted: peerMuted, isVideoOff: peerVideoOff }: any) => {
+    const onMediaState = ({ userId, isMuted: peerMuted, isVideoOff: peerVideoOff }: { userId: string; isMuted?: boolean; isVideoOff?: boolean }) => {
       const entry = peersRef.current.get(userId);
       if (!entry) return;
       entry.isMuted = !!peerMuted;
@@ -1083,7 +1158,7 @@ export function useWebRTC(
       syncRemotePeers();
     };
 
-    const onCallEnded = ({ endedBy, roomId }: any) => {
+    const onCallEnded = ({ endedBy, roomId }: { endedBy?: string; roomId?: string }) => {
       if (peerTargetRef.current?.isGroup && endedBy && peersRef.current.has(endedBy)) {
         closePeerConnection(endedBy);
         return;
