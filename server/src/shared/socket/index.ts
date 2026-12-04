@@ -14,7 +14,7 @@ import { registerRoomHandlers } from '../../features/rooms/rooms.socket';
 import { registerMessageHandlers } from '../../features/messages/messages.socket';
 import { registerPresenceHandlers } from '../../features/presence/presence.socket';
 import { registerKeyHandlers } from '../../features/keys/keys.socket';
-import { registerWebRTCHandlers } from './webrtc.socket';
+import { registerWebRTCHandlers, cleanupWebRTCOnDisconnect } from './webrtc.socket';
 import { CORS_ORIGINS, JWT_SECRET } from '../utils/constants';
 
 let ioInstance = null;
@@ -89,6 +89,7 @@ export function attachSocket(httpServer) {
     socket.on('disconnect', async () => {
       try {
         clearInterval(heartbeatInterval);
+        cleanupWebRTCOnDisconnect(socket, io);
         for (const roomId of joined) {
           socket.to(roomId).emit('room:user-left', { roomId, userId: socket.user.id });
         }
