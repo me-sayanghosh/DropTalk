@@ -67,6 +67,9 @@ router.post('/send', async (req, res) => {
     if (!toUserId || (!trimmedText && (!attachments || attachments.length === 0))) {
       return res.status(400).json({ error: 'toUserId and message text or attachment required' });
     }
+    if (!mongoose.Types.ObjectId.isValid(String(toUserId))) {
+      return res.status(400).json({ error: 'Invalid recipient userId' });
+    }
     if (toUserId === fromUserId) {
       return res.status(400).json({ error: 'Cannot DM yourself' });
     }
@@ -84,18 +87,29 @@ router.post('/send', async (req, res) => {
 
     if (!room) {
       const dmName = `dm-${[fromUserId, toUserId].sort().join('-')}`;
-      room = await Room.create({
-        name: dmName,
-        createdBy: fromUserId,
-        type: 'public',
-        isDM: true,
-        dmStatus: 'pending',
-        dmInitiator: fromUserId,
-        members: [
-          { user: fromUserId, role: 'member' },
-          { user: toUserId, role: 'member' },
-        ],
-      });
+      try {
+        room = await Room.create({
+          name: dmName,
+          createdBy: fromUserId,
+          type: 'private',
+          isDM: true,
+          dmStatus: 'pending',
+          dmInitiator: fromUserId,
+          members: [
+            { user: fromUserId, role: 'member' },
+            { user: toUserId, role: 'member' },
+          ],
+        });
+      } catch (createErr: unknown) {
+        if ((createErr as { code?: number })?.code === 11000) {
+          room = await Room.findOne({ name: dmName });
+        } else {
+          throw createErr;
+        }
+      }
+      if (!room) {
+        return res.status(500).json({ error: 'Failed to initialize direct message conversation' });
+      }
     }
 
     const existingCount = await Message.countDocuments({ room: room._id });

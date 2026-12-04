@@ -13,6 +13,20 @@ import { getErrorMessage } from '../../shared/utils/helpers';
 const router = Router();
 router.use(requireAuth);
 
+router.param('roomId', (_req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ error: 'Invalid roomId' });
+  }
+  next();
+});
+
+router.param('userId', (_req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ error: 'Invalid userId' });
+  }
+  next();
+});
+
 function findMember(room: { members: Array<{ user: { toString(): string }; role: string }> }, userId: string) {
   return room.members.find((m) => m.user.toString() === userId);
 }
@@ -30,12 +44,18 @@ router.get('/', async (req, res) => {
     let rooms = await Room.find({ isDM: { $ne: true } }).sort({ createdAt: 1 });
     if (rooms.length === 0 && req.user?.id) {
       for (const d of DEFAULT_ROOMS) {
-        await Room.create({
-          name: d.name,
-          createdBy: req.user.id,
-          type: d.type,
-          members: [{ user: req.user.id, role: 'owner', joinedAt: new Date(), muted: false }],
-        });
+        await Room.findOneAndUpdate(
+          { name: d.name },
+          {
+            $setOnInsert: {
+              name: d.name,
+              createdBy: req.user.id,
+              type: d.type,
+              members: [{ user: req.user.id, role: 'owner', joinedAt: new Date(), muted: false }],
+            },
+          },
+          { upsert: true },
+        ).catch(() => {});
       }
       rooms = await Room.find({ isDM: { $ne: true } }).sort({ createdAt: 1 });
     }
@@ -52,21 +72,40 @@ router.get('/', async (req, res) => {
 
     const enrichedRooms = await Promise.all(
       rooms.map(async (r) => {
-        const lastMsg = await Message.findOne({ room: r._id, deleted: { $ne: true } })
-          .sort({ createdAt: -1 })
-          .populate<{ sender: { username?: string } | null }>('sender', 'username')
-          .lean();
+        const isMember = membershipIds.has(r._id.toString());
+        const canSeeActivity = r.type !== 'private' || isMember;
+        const summary = r.toSummary();
+
+        let lastMessage = null;
+        if (canSeeActivity) {
+          const lastMsg = await Message.findOne({ room: r._id, deleted: { $ne: true } })
+            .sort({ createdAt: -1 })
+            .populate<{ sender: { username?: string } | null }>('sender', 'username')
+            .lean();
+          if (lastMsg) {
+            lastMessage = {
+              text: lastMsg.text || (lastMsg.attachments?.length ? 'Sent an attachment' : ''),
+              senderUsername: lastMsg.sender?.username || 'User',
+              createdAt: lastMsg.createdAt,
+            };
+          }
+        }
 
         return {
-          ...r.toSummary(),
+          ...summary,
+          inviteCode: isMember ? summary.inviteCode : null,
           membersCount: r.members.length,
-          lastMessage: lastMsg
+          ...(isMember
             ? {
-                text: lastMsg.text || (lastMsg.attachments?.length ? 'Sent an attachment' : ''),
-                senderUsername: lastMsg.sender?.username || 'User',
-                createdAt: lastMsg.createdAt,
+                members: r.members.map((m) => ({
+                  user: m.user.toString(),
+                  role: m.role,
+                  joinedAt: m.joinedAt,
+                  muted: !!m.muted,
+                })),
               }
-            : null,
+            : {}),
+          lastMessage,
         };
       }),
     );
@@ -88,7 +127,16 @@ router.post('/', async (req, res) => {
 
     const roomType = ROOM_TYPES.includes(type) ? type : 'public';
     const existing = await Room.findOne({ name: name.trim() });
-    if (existing) return res.status(200).json({ room: existing.toSummary() });
+    if (existing) {
+      const isMember = Boolean(findMember(existing, req.user.id));
+      if (existing.isDM || (existing.type === 'private' && !isMember)) {
+        return res.status(409).json({ error: 'A room with this name already exists' });
+      }
+      const summary = existing.toSummary();
+      return res.status(200).json({
+        room: isMember ? summary : { ...summary, inviteCode: null },
+      });
+    }
 
     const expiresAt =
       roomType === 'ephemeral'
@@ -119,10 +167,19 @@ router.get('/:roomId', async (req, res) => {
   try {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
-    if (room.type === 'private' && !findMember(room, req.user.id)) {
-      return res.status(403).json({ error: 'not a member of this private room' });
+    const isMember = Boolean(findMember(room, req.user.id));
+    if ((room.type === 'private' || room.isDM) && !isMember) {
+      return res.status(403).json({
+        error: room.isDM ? 'not a participant of this conversation' : 'not a member of this private room',
+      });
     }
-    res.json({ room: room.toClient() });
+    const client = room.toClient();
+    if (!isMember) {
+      client.inviteCode = null;
+      client.bannedUsers = [];
+      client.pendingRequests = [];
+    }
+    res.json({ room: client });
   } catch (err) {
     handleError(res, err);
   }

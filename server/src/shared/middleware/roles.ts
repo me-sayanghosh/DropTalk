@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import mongoose from 'mongoose';
 import { Room } from '../../features/rooms/room.model';
 import { ROLE_HIERARCHY } from '../utils/constants';
 
@@ -11,8 +12,10 @@ function withRoomMemberCheck(
 ) {
   return async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { roomId } = req.params;
-      if (!roomId) return res.status(400).json({ error: 'roomId required' });
+      const roomId = typeof req.params.roomId === 'string' ? req.params.roomId : '';
+      if (!roomId || !mongoose.Types.ObjectId.isValid(roomId)) {
+        return res.status(400).json({ error: 'valid roomId required' });
+      }
 
       const room = await Room.findById(roomId);
       if (!room) return res.status(404).json({ error: 'room not found' });

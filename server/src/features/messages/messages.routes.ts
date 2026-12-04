@@ -59,16 +59,24 @@ async function verifyRoomAccess(
   res: Response,
   requireMembership = false,
 ) {
+  if (!mongoose.Types.ObjectId.isValid(roomId)) {
+    res.status(400).json({ error: 'invalid roomId' });
+    return null;
+  }
   const room = await Room.findById(roomId);
   if (!room) {
     res.status(404).json({ error: 'room not found' });
     return null;
   }
-  if (requireMembership || room.type === 'private') {
+  if (requireMembership || room.type === 'private' || room.isDM) {
     const isMember = room.members.some((m) => m.user.toString() === userId);
     if (!isMember) {
       res.status(403).json({
-        error: requireMembership ? 'not a member of this room' : 'not a member of this private room',
+        error: room.isDM
+          ? 'not a participant of this conversation'
+          : requireMembership
+            ? 'not a member of this room'
+            : 'not a member of this private room',
       });
       return null;
     }
@@ -194,7 +202,7 @@ router.post('/:roomId/messages', async (req, res) => {
 
     let member = room.members.find((m) => m.user.toString() === req.user.id);
     if (!member) {
-      if (room.type === 'public') {
+      if (room.type === 'public' && !room.isDM) {
         room.members.push({ user: req.user.id, role: 'member', joinedAt: new Date(), muted: false });
         await room.save();
         member = room.members.find((m) => m.user.toString() === req.user.id);
@@ -699,7 +707,7 @@ export async function backfillMessages(
 
   const accessibleIds = new Set<string>();
   for (const doc of roomDocs) {
-    if (doc.type === 'private' && !doc.members.some((m) => m.user.toString() === userId)) {
+    if ((doc.type === 'private' || doc.isDM) && !doc.members.some((m) => m.user.toString() === userId)) {
       continue;
     }
     accessibleIds.add(doc._id.toString());

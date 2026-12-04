@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from 'express';
+import mongoose from 'mongoose';
 import { Message } from './message.model';
 import { Room } from '../rooms/room.model';
 import { requireAuth } from '../../shared/middleware/auth';
@@ -10,13 +11,19 @@ const router = Router();
 router.use(requireAuth);
 
 async function checkRoomAccess(roomId: string, userId: string, res: Response) {
+  if (!mongoose.Types.ObjectId.isValid(roomId)) {
+    res.status(400).json({ error: 'Invalid roomId' });
+    return null;
+  }
   const room = await Room.findById(roomId);
   if (!room) {
     res.status(404).json({ error: 'room not found' });
     return null;
   }
-  if (room.type === 'private' && !room.members.some((m) => m.user.toString() === userId)) {
-    res.status(403).json({ error: 'not a member of this private room' });
+  if ((room.type === 'private' || room.isDM) && !room.members.some((m) => m.user.toString() === userId)) {
+    res.status(403).json({
+      error: room.isDM ? 'not a participant of this conversation' : 'not a member of this private room',
+    });
     return null;
   }
   return room;

@@ -182,4 +182,40 @@ describe('Rooms API', () => {
     const afterDel = await Room.findById(room._id);
     expect(afterDel).toBeNull();
   });
+
+  test('GET /api/rooms scrubs private inviteCode/lastMessage for outsiders and blocks DM access', async () => {
+    const ownerToken = makeToken(ownerUser);
+    const outsiderToken = makeToken(outsiderUser);
+
+    const privateRoom = await Room.create({
+      name: 'hidden-secret',
+      createdBy: ownerUser._id,
+      type: 'private',
+      inviteCode: 'SECRET123',
+      members: [{ user: ownerUser._id, role: 'owner', joinedAt: new Date(), muted: false }],
+    });
+
+    const listRes = await request('GET', '/api/rooms', outsiderToken);
+    expect(listRes.status).toBe(200);
+    const listedPrivate = listRes.body.rooms.find((r: any) => r.id === privateRoom._id.toString());
+    expect(listedPrivate.inviteCode).toBeNull();
+    expect(listedPrivate.lastMessage).toBeNull();
+
+    const dmRoom = await Room.create({
+      name: `dm-${ownerUser._id}-${memberUser._id}`,
+      createdBy: ownerUser._id,
+      type: 'public',
+      isDM: true,
+      members: [
+        { user: ownerUser._id, role: 'member', joinedAt: new Date(), muted: false },
+        { user: memberUser._id, role: 'member', joinedAt: new Date(), muted: false },
+      ],
+    });
+
+    const dmRead = await request('GET', `/api/rooms/${dmRoom._id}`, outsiderToken);
+    expect(dmRead.status).toBe(403);
+
+    const badIdRes = await request('GET', '/api/rooms/not-an-object-id', ownerToken);
+    expect(badIdRes.status).toBe(400);
+  });
 });

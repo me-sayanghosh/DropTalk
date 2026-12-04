@@ -87,7 +87,7 @@ export function registerMessageHandlers(
         if (!joined.has(targetRoomId)) {
           const existingMember = room.members.find((m) => m.user.toString() === socket.user.id);
           if (!existingMember) {
-            if (room.type === 'public') {
+            if (room.type === 'public' && !room.isDM) {
               room.members.push({ user: socket.user.id, role: 'member', joinedAt: new Date(), muted: false });
               await room.save();
             } else {

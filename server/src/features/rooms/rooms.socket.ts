@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import type { Server, Socket } from 'socket.io';
 import { Room } from './room.model';
 import { User } from '../auth/user.model';
@@ -37,7 +38,7 @@ export function registerRoomHandlers(
 ) {
   socket.on('room:join', async ({ roomId }: { roomId: string }, ack?: AckFn) => {
     try {
-      if (!roomId) throw new Error('roomId required');
+      if (!roomId || !mongoose.Types.ObjectId.isValid(roomId)) throw new Error('valid roomId required');
       const room = await Room.findById(roomId);
       if (!room) throw new Error('room not found');
 
@@ -45,8 +46,8 @@ export function registerRoomHandlers(
       if (isBanned) throw new Error('you are banned from this room');
 
       const existingMember = room.members.find((m) => m.user.toString() === socket.user.id);
-      if (room.type === 'private' && !existingMember) {
-        throw new Error('not a member of this private room');
+      if ((room.type === 'private' || room.isDM) && !existingMember) {
+        throw new Error(room.isDM ? 'not a participant of this conversation' : 'not a member of this private room');
       }
 
       if (!existingMember) {
