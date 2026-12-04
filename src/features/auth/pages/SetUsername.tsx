@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { motion } from 'framer-motion';
 import { useAuth } from '../../../shared/context/AuthContext';
-import { API_BASE, STORAGE_KEYS } from '../../../shared/utils/constants';
+import { api } from '../../../shared/utils/api';
 import { SECTION_EASE } from '../../../shared/utils/animations';
 
 export default function SetUsername() {
@@ -20,22 +20,12 @@ export default function SetUsername() {
     setErr('');
     setBusy(true);
     try {
-      const token = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN) : '';
-      const res = await fetch(`${API_BASE}/auth/username`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ username }),
-      });
-      const contentType = res.headers.get('content-type') || '';
-      const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
-      if (!res.ok) throw new Error(data?.error || `Failed to set username (${res.status})`);
+      const { data } = await api.put('/auth/username', { username });
       setUser(data.user);
       router.push('/chat');
-    } catch (e: any) {
-      setErr(e.message);
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { error?: string } }; message?: string };
+      setErr(axiosErr.response?.data?.error || axiosErr.message || 'Failed to set username');
     } finally {
       setBusy(false);
     }

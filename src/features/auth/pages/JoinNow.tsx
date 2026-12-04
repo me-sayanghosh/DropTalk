@@ -7,7 +7,8 @@ import { useGoogleLogin } from '@react-oauth/google';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Mail, ArrowRight, ArrowLeft, ShieldCheck, KeyRound, RotateCcw, CheckCircle2 } from 'lucide-react';
 import { useAuth } from '../../../shared/context/AuthContext';
-import { API_BASE, GOOGLE_CLIENT_ID } from '../../../shared/utils/constants';
+import { api } from '../../../shared/utils/api';
+import { GOOGLE_CLIENT_ID } from '../../../shared/utils/constants';
 
 const isRealGoogleId =
   GOOGLE_CLIENT_ID &&
@@ -15,35 +16,16 @@ const isRealGoogleId =
   !GOOGLE_CLIENT_ID.includes('dummy') &&
   !GOOGLE_CLIENT_ID.includes('example');
 
-async function safeParseResponse(res: Response, fallbackError: string) {
-  const contentType = res.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) {
-    const data = await res.json().catch(() => null);
-    if (!res.ok) {
-      throw new Error(data?.error || `${fallbackError} (${res.status})`);
-    }
-    return data;
+function extractApiError(err: unknown, fallback: string): string {
+  const axiosErr = err as { response?: { data?: { error?: string }; status?: number }; message?: string };
+  if (axiosErr.response?.data?.error) return axiosErr.response.data.error;
+  if (axiosErr.response?.status === 404) {
+    return 'Backend API endpoint not found (404).';
   }
-
-  if (!res.ok) {
-    if (res.status === 404) {
-      throw new Error('Backend API endpoint not found (404). Please ensure the backend server is running and configured.');
-    }
-    if (res.status === 502 || res.status === 503) {
-      throw new Error(`Backend server is starting up or temporarily unavailable (${res.status}). Please try again shortly.`);
-    }
-
-    const text = await res.text().catch(() => '');
-    if (text) {
-      // Strip any HTML markup if present
-      const clean = text.replace(/<[^>]*>?/gm, '').trim();
-      if (clean && clean.length < 300) {
-        throw new Error(`${fallbackError}: ${clean}`);
-      }
-    }
-    throw new Error(`${fallbackError} (status: ${res.status})`);
+  if (axiosErr.response?.status === 502 || axiosErr.response?.status === 503) {
+    return `Backend server is temporarily unavailable (${axiosErr.response.status}).`;
   }
-  throw new Error('Server returned an unexpected non-JSON response.');
+  return axiosErr.message || fallback;
 }
 
 export default function JoinNow() {
@@ -86,17 +68,12 @@ export default function JoinNow() {
         }
 
         setLoadingStatusText('INITIALIZING SECURE SESSION…');
-        const backendRes = await fetch(`${API_BASE}/auth/google-direct`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: googleUser.email,
-            name: googleUser.name || '',
-            picture: googleUser.picture || '',
-            googleId: googleUser.sub || '',
-          }),
+        const { data } = await api.post('/auth/google-direct', {
+          email: googleUser.email,
+          name: googleUser.name || '',
+          picture: googleUser.picture || '',
+          googleId: googleUser.sub || '',
         });
-        const data = await safeParseResponse(backendRes, 'Google sign-in failed on server');
 
         setLoadingStatusText('LAUNCHING HOME CHAT…');
         login({ accessToken: data.accessToken, refreshToken: data.refreshToken, user: data.user });
@@ -105,8 +82,8 @@ export default function JoinNow() {
         } else {
           router.push('/chat');
         }
-      } catch (e: any) {
-        setErr(e.message);
+      } catch (e: unknown) {
+        setErr(extractApiError(e, 'Google sign-in failed on server'));
         setAuthSuccessLoading(false);
         setBusy(false);
       }
@@ -141,19 +118,14 @@ export default function JoinNow() {
 
     setBusy(true);
     try {
-      const res = await fetch(`${API_BASE}/auth/send-otp`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email }),
-      });
-      const data = await safeParseResponse(res, 'Failed to send OTP');
+      await api.post('/auth/send-otp', { email });
 
       setStep('otp');
       setResendCooldown(30);
       setInfo(`Verification code sent to ${email}`);
       setTimeout(() => inputRefs[0].current?.focus(), 150);
-    } catch (e: any) {
-      setErr(e.message);
+    } catch (e: unknown) {
+      setErr(extractApiError(e, 'Failed to send OTP'));
     } finally {
       setBusy(false);
     }
@@ -215,12 +187,7 @@ export default function JoinNow() {
     setAuthSuccessLoading(true);
     setLoadingStatusText('VERIFYING SECURITY CODE…');
     try {
-      const res = await fetch(`${API_BASE}/auth/verify-otp`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, otp: code }),
-      });
-      const data = await safeParseResponse(res, 'Verification failed');
+      const { data } = await api.post('/auth/verify-otp', { email, otp: code });
 
       setLoadingStatusText('LAUNCHING HOME CHAT…');
       login({ accessToken: data.accessToken, refreshToken: data.refreshToken, user: data.user });
@@ -229,8 +196,8 @@ export default function JoinNow() {
       } else {
         router.push('/chat');
       }
-    } catch (e: any) {
-      setErr(e.message);
+    } catch (e: unknown) {
+      setErr(extractApiError(e, 'Verification failed'));
       setAuthSuccessLoading(false);
       setBusy(false);
     }
