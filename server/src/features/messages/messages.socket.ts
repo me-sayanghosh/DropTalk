@@ -1,3 +1,5 @@
+import type { Server, Socket } from 'socket.io';
+import mongoose from 'mongoose';
 import { Message } from './message.model';
 import { Room } from '../rooms/room.model';
 import { User } from '../auth/user.model';
@@ -5,261 +7,251 @@ import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { removeTyping } from '../presence/presence.service';
 import { createNotification } from '../notifications/notifications.service';
 import { cacheService } from '../../shared/cache/cache.service';
+import { getErrorMessage } from '../../shared/utils/helpers';
 
-const slowModeMap = new Map();
+type AckFn = (payload: Record<string, unknown>) => void;
 
-/**
- * Parse @username mentions from raw text.
- * Returns an array of unique usernames found.
- */
-function parseMentions(text) {
+const slowModeMap = new Map<string, number>();
+
+const DISAPPEARING_MS: Record<string, number> = {
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  '90d': 90 * 24 * 60 * 60 * 1000,
+};
+
+function parseMentions(text: string) {
   const matches = text.match(/@(\w+)/g) || [];
   return [...new Set(matches.map((m) => m.slice(1).toLowerCase()))];
 }
 
-/**
- * Resolve usernames to user IDs and filter out the sender.
- */
-async function resolveMentionIds(usernames, senderId) {
+async function resolveMentionIds(usernames: string[], senderId: string) {
   if (usernames.length === 0) return [];
   const users = await User.find({ username: { $in: usernames } }).select('_id').lean();
   return users.map((u) => u._id).filter((id) => id.toString() !== senderId);
 }
 
-export function registerMessageHandlers(socket, io, { joined }) {
-  socket.on('message:send', async ({
-    roomId,
-    text = '',
-    attachments = [],
-    clientMsgId,
-    replyTo,
-    forwardedFrom,
-    isVoiceNote = false,
-    voiceDuration = 0,
-    voiceWaveform = [],
-    isForwarded = false,
-    forwardedCount = 0,
-    location = null,
-    caption = '',
-  }, ack) => {
-    try {
-      const trimmedText = typeof text === 'string' ? text.trim() : '';
-      if (!roomId || (!trimmedText && !location && (!attachments || attachments.length === 0))) {
-        throw new Error('roomId and message text or attachment required');
-      }
+async function findIdempotentPayload(clientMsgId?: string | null) {
+  if (!clientMsgId) return null;
+  const existing = await Message.findOne({ clientMsgId }).lean();
+  if (!existing) return null;
+  return {
+    ...existing,
+    roomId: existing.room.toString(),
+    senderId: existing.sender.toString(),
+  };
+}
 
-      const allowed = await checkSocketRateLimit(socket.user.id, 'message', { windowMs: 60000, max: 30 });
-      if (!allowed) throw new Error('rate limit exceeded, slow down');
-
-      const room = await Room.findById(roomId);
-      if (!room) throw new Error('room not found');
-
-      const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id);
-      if (isBanned) throw new Error('you are banned from this room');
-
-      if (!joined.has(roomId)) {
-        const existingMember = room.members.find((m) => m.user.toString() === socket.user.id);
-        if (!existingMember) {
-          if (room.type === 'public') {
-            room.members.push({ user: socket.user.id, role: 'member', joinedAt: new Date(), muted: false });
-            await room.save();
-          } else {
-            throw new Error('not a member of this room');
-          }
-        }
-        socket.join(roomId);
-        joined.add(roomId);
-      }
-
-      const member = room.members.find((m) => m.user.toString() === socket.user.id);
-      if (member && member.muted) throw new Error('you are muted in this room');
-
-      if (room.onlyAdminsCanMessage && member && member.role !== 'owner' && member.role !== 'moderator') {
-        throw new Error('Only admins can send messages in this group');
-      }
-
-      // Enforce Room Slow Mode (seconds delay) for non-owners/mods
-      if (room.slowMode > 0 && (!member || (member.role !== 'owner' && member.role !== 'moderator'))) {
-        const slowKey = `${roomId}:${socket.user.id}`;
-        const lastSent = slowModeMap.get(slowKey);
-        const now = Date.now();
-        if (lastSent && now - lastSent < room.slowMode * 1000) {
-          const remainingSec = Math.ceil((room.slowMode * 1000 - (now - lastSent)) / 1000);
-          throw new Error(`Slow mode active. Please wait ${remainingSec} seconds before sending another message.`);
-        }
-        slowModeMap.set(slowKey, now);
-      }
-
-      if (room.isDM) {
-        const partnerMember = (room.members || []).find((m) => m.user?.toString() !== socket.user.id);
-        if (partnerMember) {
-          const partnerId = partnerMember.user.toString();
-          const [senderUser, recipientUser] = await Promise.all([
-            User.findById(socket.user.id),
-            User.findById(partnerId),
-          ]);
-          const toUserBlockedFrom = (recipientUser?.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === socket.user.id
-          );
-          if (toUserBlockedFrom) {
-            throw new Error('You cannot message this user');
-          }
-          const fromUserBlockedTo = (senderUser?.privacySettings?.blockedUsers || []).some(
-            (id: any) => id.toString() === partnerId
-          );
-          if (fromUserBlockedTo) {
-            throw new Error('You have blocked this user. Unblock to send a message.');
-          }
+export function registerMessageHandlers(
+  socket: Socket,
+  io: Server,
+  { joined }: { joined: Set<string> },
+) {
+  socket.on(
+    'message:send',
+    async (
+      {
+        roomId,
+        text = '',
+        attachments = [],
+        clientMsgId,
+        replyTo,
+        forwardedFrom,
+        isVoiceNote = false,
+        voiceDuration = 0,
+        voiceWaveform = [],
+        isForwarded = false,
+        forwardedCount = 0,
+        location = null,
+        caption = '',
+      }: Record<string, unknown>,
+      ack?: AckFn,
+    ) => {
+      const targetRoomId = typeof roomId === 'string' ? roomId : '';
+      const rawClientMsgId = typeof clientMsgId === 'string' ? clientMsgId : null;
+      try {
+        const trimmedText = typeof text === 'string' ? text.trim() : '';
+        const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+        if (!targetRoomId || (!trimmedText && !location && !hasAttachments)) {
+          throw new Error('roomId and message text or attachment required');
         }
 
-        if (room.dmStatus === 'pending') {
-          if (room.dmInitiator?.toString() !== socket.user.id) {
-            throw new Error('DM request is pending acceptance');
+        const allowed = await checkSocketRateLimit(socket.user.id, 'message', { windowMs: 60000, max: 30 });
+        if (!allowed) throw new Error('rate limit exceeded, slow down');
+
+        const room = await Room.findById(targetRoomId);
+        if (!room) throw new Error('room not found');
+
+        const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id);
+        if (isBanned) throw new Error('you are banned from this room');
+
+        if (!joined.has(targetRoomId)) {
+          const existingMember = room.members.find((m) => m.user.toString() === socket.user.id);
+          if (!existingMember) {
+            if (room.type === 'public') {
+              room.members.push({ user: socket.user.id, role: 'member', joinedAt: new Date(), muted: false });
+              await room.save();
+            } else {
+              throw new Error('not a member of this room');
+            }
           }
-          const existingCount = await Message.countDocuments({ room: roomId });
-          if (existingCount > 0) {
-            throw new Error('Wait for the recipient to accept your DM request');
+          socket.join(targetRoomId);
+          joined.add(targetRoomId);
+        }
+
+        const member = room.members.find((m) => m.user.toString() === socket.user.id);
+        if (member?.muted) throw new Error('you are muted in this room');
+
+        const isAdmin = member?.role === 'owner' || member?.role === 'moderator';
+        if (room.onlyAdminsCanMessage && member && !isAdmin) {
+          throw new Error('Only admins can send messages in this group');
+        }
+
+        if (room.slowMode > 0 && (!member || !isAdmin)) {
+          const slowKey = `${targetRoomId}:${socket.user.id}`;
+          const lastSent = slowModeMap.get(slowKey);
+          const now = Date.now();
+          if (lastSent && now - lastSent < room.slowMode * 1000) {
+            const remainingSec = Math.ceil((room.slowMode * 1000 - (now - lastSent)) / 1000);
+            throw new Error(`Slow mode active. Please wait ${remainingSec} seconds before sending another message.`);
+          }
+          slowModeMap.set(slowKey, now);
+        }
+
+        if (room.isDM) {
+          const partnerMember = (room.members || []).find((m) => m.user?.toString() !== socket.user.id);
+          if (partnerMember) {
+            const partnerId = partnerMember.user.toString();
+            const [senderUser, recipientUser] = await Promise.all([
+              User.findById(socket.user.id),
+              User.findById(partnerId),
+            ]);
+            const toUserBlockedFrom = (recipientUser?.privacySettings?.blockedUsers || []).some(
+              (id) => id.toString() === socket.user.id,
+            );
+            if (toUserBlockedFrom) {
+              throw new Error('You cannot message this user');
+            }
+            const fromUserBlockedTo = (senderUser?.privacySettings?.blockedUsers || []).some(
+              (id) => id.toString() === partnerId,
+            );
+            if (fromUserBlockedTo) {
+              throw new Error('You have blocked this user. Unblock to send a message.');
+            }
+          }
+
+          if (room.dmStatus === 'pending') {
+            if (room.dmInitiator?.toString() !== socket.user.id) {
+              throw new Error('DM request is pending acceptance');
+            }
+            const existingCount = await Message.countDocuments({ room: targetRoomId });
+            if (existingCount > 0) {
+              throw new Error('Wait for the recipient to accept your DM request');
+            }
           }
         }
-      }
 
-      if (clientMsgId) {
-        const existing = await Message.findOne({ clientMsgId }).lean();
-        if (existing) {
-          const payload = { ...existing, roomId: existing.room.toString(), senderId: existing.sender.toString() };
-          ack?.({ ok: true, message: payload });
+        const existingPayload = await findIdempotentPayload(rawClientMsgId);
+        if (existingPayload) {
+          ack?.({ ok: true, message: existingPayload });
           return;
         }
-      }
 
-      await removeTyping(roomId, socket.user.id);
+        await removeTyping(targetRoomId, socket.user.id);
 
-      // Resolve @mentions
-      const mentionedUsernames = parseMentions(trimmedText);
-      const mentionIds = await resolveMentionIds(mentionedUsernames, socket.user.id);
+        const mentionIds = await resolveMentionIds(parseMentions(trimmedText), socket.user.id);
+        const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
+        const expiresAt = timerMs ? new Date(Date.now() + timerMs) : null;
+        const loc = location && typeof location === 'object' ? (location as { latitude?: number }) : null;
 
-      // Calculate disappearing message expiration
-      let expiresAt: Date | null = null;
-      if (room.disappearingTimer === '24h') {
-        expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-      } else if (room.disappearingTimer === '7d') {
-        expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-      } else if (room.disappearingTimer === '90d') {
-        expiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
-      }
-
-      const msg = await Message.create({
-        room: roomId,
-        sender: socket.user.id,
-        text: trimmedText,
-        attachments: Array.isArray(attachments) ? attachments : [],
-        clientMsgId: clientMsgId || null,
-        replyTo: replyTo || null,
-        forwardedFrom: forwardedFrom || null,
-        mentions: mentionIds,
-        deliveryStatus: 'sent',
-        expiresAt,
-        isVoiceNote: !!isVoiceNote,
-        voiceDuration: typeof voiceDuration === 'number' ? voiceDuration : 0,
-        voiceWaveform: Array.isArray(voiceWaveform) ? voiceWaveform : [],
-        isForwarded: !!isForwarded,
-        forwardedCount: typeof forwardedCount === 'number' ? forwardedCount : 0,
-        location: location && location.latitude != null ? location : undefined,
-        caption: typeof caption === 'string' ? caption.slice(0, 500) : '',
-      });
-      const payload = {
-        ...msg.toClient(),
-        sender: { id: socket.user.id, username: socket.user.username },
-        senderUsername: socket.user.username,
-        replyTo: msg.replyTo ? msg.replyTo.toString() : null,
-      };
-
-      // Invalidate room messages cache
-      cacheService.delete(`msgs:${roomId}:*`);
-
-      io.to(roomId).emit('message:new', { roomId, message: payload });
-
-      // Notify each member of the room via their personal socket room
-      const memberIds = (room.members || [])
-        .map((m) => (m.user ? m.user.toString() : ''))
-        .filter((id) => id && id !== socket.user.id);
-      const mentionIdStrings = new Set(mentionIds.map((id) => id.toString()));
-
-      for (const memberId of memberIds) {
-        // Emit real-time message event to member's personal socket channel
-        io.to(`user:${memberId}`).emit('message:new', { roomId, message: payload });
-
-        if (mentionIdStrings.has(memberId)) {
-          // Mention notification is created below
-          continue;
-        }
-
-        // Persist notification for non-mentioned members
-        if (room.isDM) {
-          createNotification({
-            userId: memberId,
-            actorId: socket.user.id,
-            type: 'dm',
-            title: `New DM from @${socket.user.username}`,
-            message: trimmedText ? trimmedText.substring(0, 100) : 'Sent an attachment',
-            link: '/chat',
-            roomId,
-            messageId: msg._id,
-          }).catch((e) => console.error('[dm notification] error:', e.message));
-        } else {
-          createNotification({
-            userId: memberId,
-            actorId: socket.user.id,
-            type: 'channel',
-            title: `#${room.name}: @${socket.user.username}`,
-            message: trimmedText ? trimmedText.substring(0, 100) : 'Sent an attachment',
-            link: '/chat',
-            roomId,
-            messageId: msg._id,
-          }).catch((e) => console.error('[channel notification] error:', e.message));
-        }
-      }
-
-      // Notify each mentioned user via their personal socket room and persist mention notification
-      for (const mentionedId of mentionIds) {
-        io.to(`user:${mentionedId.toString()}`).emit('message:mention', {
-          roomId,
-          messageId: msg._id.toString(),
-          fromUsername: socket.user.username,
-          text: text.trim().substring(0, 120),
-          roomName: room.name,
+        const msg = await Message.create({
+          room: targetRoomId,
+          sender: socket.user.id,
+          text: trimmedText,
+          attachments: hasAttachments ? attachments : [],
+          clientMsgId: rawClientMsgId,
+          replyTo: replyTo || null,
+          forwardedFrom: forwardedFrom || null,
+          mentions: mentionIds,
+          deliveryStatus: 'sent',
+          expiresAt,
+          isVoiceNote: !!isVoiceNote,
+          voiceDuration: typeof voiceDuration === 'number' ? voiceDuration : 0,
+          voiceWaveform: Array.isArray(voiceWaveform) ? voiceWaveform : [],
+          isForwarded: !!isForwarded,
+          forwardedCount: typeof forwardedCount === 'number' ? forwardedCount : 0,
+          location: loc && loc.latitude != null ? loc : undefined,
+          caption: typeof caption === 'string' ? caption.slice(0, 500) : '',
         });
 
-        createNotification({
-          userId: mentionedId,
-          actorId: socket.user.id,
-          type: 'mention',
-          title: `@${socket.user.username} mentioned you in #${room.name}`,
-          message: text.trim().substring(0, 100),
-          link: '/chat',
-          roomId,
-          messageId: msg._id,
-        }).catch((e) => console.error('[mention notification] error:', e.message));
-      }
+        const payload = {
+          ...msg.toClient(),
+          sender: { id: socket.user.id, username: socket.user.username },
+          senderUsername: socket.user.username,
+          replyTo: msg.replyTo ? msg.replyTo.toString() : null,
+        };
 
-      ack?.({ ok: true, message: payload });
-    } catch (err) {
-      if (err.code === 11000) {
-        const existing = await Message.findOne({ clientMsgId }).lean();
-        if (existing) {
-          ack?.({ ok: true, message: { ...existing, roomId: existing.room.toString(), senderId: existing.sender.toString() } });
-          return;
+        cacheService.delete(`msgs:${targetRoomId}:*`);
+        io.to(targetRoomId).emit('message:new', { roomId: targetRoomId, message: payload });
+
+        const memberIds = (room.members || [])
+          .map((m) => (m.user ? m.user.toString() : ''))
+          .filter((id) => id && id !== socket.user.id);
+        const mentionIdStrings = new Set(mentionIds.map((id) => id.toString()));
+
+        for (const memberId of memberIds) {
+          io.to(`user:${memberId}`).emit('message:new', { roomId: targetRoomId, message: payload });
+          if (mentionIdStrings.has(memberId)) continue;
+
+          createNotification({
+            userId: memberId,
+            actorId: socket.user.id,
+            type: room.isDM ? 'dm' : 'channel',
+            title: room.isDM ? `New DM from @${socket.user.username}` : `#${room.name}: @${socket.user.username}`,
+            message: trimmedText ? trimmedText.substring(0, 100) : 'Sent an attachment',
+            link: '/chat',
+            roomId: targetRoomId,
+            messageId: msg._id,
+          }).catch((e) => console.error('[notification] error:', getErrorMessage(e)));
         }
+
+        for (const mentionedId of mentionIds) {
+          io.to(`user:${mentionedId.toString()}`).emit('message:mention', {
+            roomId: targetRoomId,
+            messageId: msg._id.toString(),
+            fromUsername: socket.user.username,
+            text: trimmedText.substring(0, 120),
+            roomName: room.name,
+          });
+
+          createNotification({
+            userId: mentionedId,
+            actorId: socket.user.id,
+            type: 'mention',
+            title: `@${socket.user.username} mentioned you in #${room.name}`,
+            message: trimmedText.substring(0, 100),
+            link: '/chat',
+            roomId: targetRoomId,
+            messageId: msg._id,
+          }).catch((e) => console.error('[mention notification] error:', getErrorMessage(e)));
+        }
+
+        ack?.({ ok: true, message: payload });
+      } catch (err) {
+        if ((err as { code?: number }).code === 11000) {
+          const existingPayload = await findIdempotentPayload(rawClientMsgId);
+          if (existingPayload) {
+            ack?.({ ok: true, message: existingPayload });
+            return;
+          }
+        }
+        const message = getErrorMessage(err);
+        ack?.({ ok: false, error: message });
+        socket.emit('error', { message });
       }
-      ack?.({ ok: false, error: err.message });
-      socket.emit('error', { message: err.message });
-    }
-  });
+    },
+  );
 
-
-
-
-  socket.on('message:delete', async ({ roomId, messageId }, ack) => {
+  socket.on('message:delete', async ({ roomId, messageId }: { roomId: string; messageId: string }, ack?: AckFn) => {
     try {
       const room = await Room.findById(roomId);
       if (!room) throw new Error('room not found');
@@ -275,21 +267,21 @@ export function registerMessageHandlers(socket, io, { joined }) {
       if (!isSender && !isMod) throw new Error('no permission');
 
       msg.deleted = true;
-      msg.deletedBy = socket.user.id;
+      msg.deletedBy = new mongoose.Types.ObjectId(socket.user.id);
       msg.text = '';
       await msg.save();
 
       cacheService.delete(`msgs:${roomId}:*`);
-
       io.to(roomId).emit('message:deleted', { roomId, messageId });
       ack?.({ ok: true });
     } catch (err) {
-      ack?.({ ok: false, error: err.message });
-      socket.emit('error', { message: err.message });
+      const message = getErrorMessage(err);
+      ack?.({ ok: false, error: message });
+      socket.emit('error', { message });
     }
   });
 
-  socket.on('message:delete-for-me', async ({ roomId, messageId }, ack) => {
+  socket.on('message:delete-for-me', async ({ roomId, messageId }: { roomId: string; messageId: string }, ack?: AckFn) => {
     try {
       if (!roomId || !messageId) throw new Error('roomId and messageId required');
       const room = await Room.findById(roomId);
@@ -302,90 +294,105 @@ export function registerMessageHandlers(socket, io, { joined }) {
       if (!msg) throw new Error('message not found');
 
       if (!msg.deletedFor.some((id) => id.toString() === socket.user.id)) {
-        msg.deletedFor.push(socket.user.id);
+        msg.deletedFor.push(new mongoose.Types.ObjectId(socket.user.id));
         await msg.save();
       }
 
       socket.emit('message:deleted-for-me', { roomId, messageId });
       ack?.({ ok: true });
     } catch (err) {
-      ack?.({ ok: false, error: err.message });
+      ack?.({ ok: false, error: getErrorMessage(err) });
     }
   });
 
-  socket.on('message:thread-reply', async ({ roomId, parentMessageId, text, clientMsgId, replyTo }, ack) => {
-    try {
-      if (!roomId || !parentMessageId || !text || !text.trim()) {
-        throw new Error('roomId, parentMessageId, and text required');
-      }
-
-      const allowed = await checkSocketRateLimit(socket.user.id, 'message', { windowMs: 60000, max: 30 });
-      if (!allowed) throw new Error('rate limit exceeded, slow down');
-
-      const room = await Room.findById(roomId);
-      if (!room) throw new Error('room not found');
-
-      if (!joined.has(roomId)) throw new Error('join the room before sending');
-
-      const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id);
-      if (isBanned) {
-        joined.delete(roomId);
-        socket.leave(roomId);
-        throw new Error('you are banned from this room');
-      }
-
-      const member = room.members.find((m) => m.user.toString() === socket.user.id);
-      if (!member) {
-        joined.delete(roomId);
-        socket.leave(roomId);
-        throw new Error('not a member of this room');
-      }
-      if (member.muted) throw new Error('you are muted in this room');
-
-      const parent = await Message.findOne({ _id: parentMessageId, room: roomId });
-      if (!parent) throw new Error('parent message not found');
-
-      if (clientMsgId) {
-        const existing = await Message.findOne({ clientMsgId }).lean();
-        if (existing) {
-          const payload = { ...existing, roomId: existing.room.toString(), senderId: existing.sender.toString() };
-          ack?.({ ok: true, message: payload });
-          return;
-        }
-      }
-
-      const msg = await Message.create({
-        room: roomId,
-        sender: socket.user.id,
-        text: text.trim(),
-        parentMessage: parentMessageId,
-        clientMsgId: clientMsgId || null,
-        replyTo: replyTo || null,
-      });
-
-      const payload = { ...msg.toClient(), sender: { id: socket.user.id, username: socket.user.username }, replyTo: msg.replyTo ? msg.replyTo.toString() : null };
-      cacheService.delete(`msgs:${roomId}:*`);
-      io.to(roomId).emit('message:new', { roomId, message: payload });
-      io.to(roomId).emit('message:thread-reply', {
+  socket.on(
+    'message:thread-reply',
+    async (
+      {
         roomId,
         parentMessageId,
-        reply: payload,
-      });
-      ack?.({ ok: true, message: payload });
-    } catch (err) {
-      if (err.code === 11000) {
-        const existing = await Message.findOne({ clientMsgId }).lean();
-        if (existing) {
-          ack?.({ ok: true, message: { ...existing, roomId: existing.room.toString(), senderId: existing.sender.toString() } });
+        text,
+        clientMsgId,
+        replyTo,
+      }: {
+        roomId: string;
+        parentMessageId: string;
+        text?: string;
+        clientMsgId?: string;
+        replyTo?: string;
+      },
+      ack?: AckFn,
+    ) => {
+      try {
+        if (!roomId || !parentMessageId || !text || !text.trim()) {
+          throw new Error('roomId, parentMessageId, and text required');
+        }
+
+        const allowed = await checkSocketRateLimit(socket.user.id, 'message', { windowMs: 60000, max: 30 });
+        if (!allowed) throw new Error('rate limit exceeded, slow down');
+
+        const room = await Room.findById(roomId);
+        if (!room) throw new Error('room not found');
+        if (!joined.has(roomId)) throw new Error('join the room before sending');
+
+        const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id);
+        if (isBanned) {
+          joined.delete(roomId);
+          socket.leave(roomId);
+          throw new Error('you are banned from this room');
+        }
+
+        const member = room.members.find((m) => m.user.toString() === socket.user.id);
+        if (!member) {
+          joined.delete(roomId);
+          socket.leave(roomId);
+          throw new Error('not a member of this room');
+        }
+        if (member.muted) throw new Error('you are muted in this room');
+
+        const parent = await Message.findOne({ _id: parentMessageId, room: roomId });
+        if (!parent) throw new Error('parent message not found');
+
+        const existingPayload = await findIdempotentPayload(clientMsgId);
+        if (existingPayload) {
+          ack?.({ ok: true, message: existingPayload });
           return;
         }
-      }
-      ack?.({ ok: false, error: err.message });
-      socket.emit('error', { message: err.message });
-    }
-  });
 
-  socket.on('message:react', async ({ roomId, messageId, emoji }, ack) => {
+        const msg = await Message.create({
+          room: roomId,
+          sender: socket.user.id,
+          text: text.trim(),
+          parentMessage: parentMessageId,
+          clientMsgId: clientMsgId || null,
+          replyTo: replyTo || null,
+        });
+
+        const payload = {
+          ...msg.toClient(),
+          sender: { id: socket.user.id, username: socket.user.username },
+          replyTo: msg.replyTo ? msg.replyTo.toString() : null,
+        };
+        cacheService.delete(`msgs:${roomId}:*`);
+        io.to(roomId).emit('message:new', { roomId, message: payload });
+        io.to(roomId).emit('message:thread-reply', { roomId, parentMessageId, reply: payload });
+        ack?.({ ok: true, message: payload });
+      } catch (err) {
+        if ((err as { code?: number }).code === 11000) {
+          const existingPayload = await findIdempotentPayload(clientMsgId);
+          if (existingPayload) {
+            ack?.({ ok: true, message: existingPayload });
+            return;
+          }
+        }
+        const message = getErrorMessage(err);
+        ack?.({ ok: false, error: message });
+        socket.emit('error', { message });
+      }
+    },
+  );
+
+  socket.on('message:react', async ({ roomId, messageId, emoji }: { roomId: string; messageId: string; emoji: string }, ack?: AckFn) => {
     try {
       if (!roomId || !messageId || !emoji) throw new Error('roomId, messageId, and emoji required');
       if (!joined.has(roomId)) throw new Error('join the room first');
@@ -393,6 +400,7 @@ export function registerMessageHandlers(socket, io, { joined }) {
       let msg = await Message.findOne({ _id: messageId, room: roomId });
       if (!msg) throw new Error('message not found');
 
+      const userObjectId = new mongoose.Types.ObjectId(socket.user.id);
       let isAdded = false;
       let saved = false;
       let attempts = 0;
@@ -407,21 +415,21 @@ export function registerMessageHandlers(socket, io, { joined }) {
             if (userIdx >= 0) {
               reaction.users.splice(userIdx, 1);
               if (reaction.users.length === 0) {
-                msg.reactions = msg.reactions.filter((r) => r.emoji !== emoji) as any;
+                msg.reactions.pull({ emoji });
               }
             } else {
-              reaction.users.push(socket.user.id);
+              reaction.users.push(userObjectId);
               isAdded = true;
             }
           } else {
-            msg.reactions.push({ emoji, users: [socket.user.id] });
+            msg.reactions.push({ emoji, users: [userObjectId] });
             isAdded = true;
           }
 
           await msg.save();
           saved = true;
-        } catch (saveErr: any) {
-          if (saveErr.name === 'VersionError' && attempts < 3) {
+        } catch (saveErr) {
+          if ((saveErr as { name?: string }).name === 'VersionError' && attempts < 3) {
             const refreshed = await Message.findOne({ _id: messageId, room: roomId });
             if (refreshed) {
               msg = refreshed;
@@ -451,18 +459,18 @@ export function registerMessageHandlers(socket, io, { joined }) {
           link: '/chat',
           roomId,
           messageId: msg._id.toString(),
-        }).catch((e) => console.error('[reaction notification] error:', e.message));
+        }).catch((e) => console.error('[reaction notification] error:', getErrorMessage(e)));
       }
 
       ack?.({ ok: true, reactions });
     } catch (err) {
-      ack?.({ ok: false, error: err.message });
-      socket.emit('error', { message: err.message });
+      const message = getErrorMessage(err);
+      ack?.({ ok: false, error: message });
+      socket.emit('error', { message });
     }
   });
 
-  // Message Edit Event
-  socket.on('message:edit', async ({ roomId, messageId, text }, ack) => {
+  socket.on('message:edit', async ({ roomId, messageId, text }: { roomId: string; messageId: string; text?: string }, ack?: AckFn) => {
     try {
       if (!roomId || !messageId || !text?.trim()) throw new Error('roomId, messageId, and text required');
       if (!joined.has(roomId)) throw new Error('join the room first');
@@ -490,12 +498,11 @@ export function registerMessageHandlers(socket, io, { joined }) {
       io.to(roomId).emit('message:edited', payload);
       ack?.({ ok: true, message: payload });
     } catch (err) {
-      ack?.({ ok: false, error: err.message });
+      ack?.({ ok: false, error: getErrorMessage(err) });
     }
   });
 
-  // Message Pin Event
-  socket.on('message:pin', async ({ roomId, messageId }, ack) => {
+  socket.on('message:pin', async ({ roomId, messageId }: { roomId: string; messageId: string }, ack?: AckFn) => {
     try {
       if (!roomId || !messageId) throw new Error('roomId and messageId required');
       if (!joined.has(roomId)) throw new Error('join the room first');
@@ -508,7 +515,7 @@ export function registerMessageHandlers(socket, io, { joined }) {
 
       if (!room.pinnedMessages) room.pinnedMessages = [];
       if (!room.pinnedMessages.some((p) => p.toString() === messageId)) {
-        room.pinnedMessages.push(messageId);
+        room.pinnedMessages.push(msg._id);
         await room.save();
       }
 
@@ -516,12 +523,11 @@ export function registerMessageHandlers(socket, io, { joined }) {
       io.to(roomId).emit('message:pinned', { roomId, messageId, pinnedMessages: pinnedIds });
       ack?.({ ok: true, pinnedMessages: pinnedIds });
     } catch (err) {
-      ack?.({ ok: false, error: err.message });
+      ack?.({ ok: false, error: getErrorMessage(err) });
     }
   });
 
-  // Message Unpin Event
-  socket.on('message:unpin', async ({ roomId, messageId }, ack) => {
+  socket.on('message:unpin', async ({ roomId, messageId }: { roomId: string; messageId: string }, ack?: AckFn) => {
     try {
       if (!roomId || !messageId) throw new Error('roomId and messageId required');
       if (!joined.has(roomId)) throw new Error('join the room first');
@@ -538,12 +544,11 @@ export function registerMessageHandlers(socket, io, { joined }) {
       io.to(roomId).emit('message:unpinned', { roomId, messageId, pinnedMessages: pinnedIds });
       ack?.({ ok: true, pinnedMessages: pinnedIds });
     } catch (err) {
-      ack?.({ ok: false, error: err.message });
+      ack?.({ ok: false, error: getErrorMessage(err) });
     }
   });
 
-  // Message Ack / Delivery Receipt Event (Double grey tick status)
-  socket.on('message:ack-received', async ({ roomId, messageId }, ack) => {
+  socket.on('message:ack-received', async ({ roomId, messageId }: { roomId: string; messageId: string }, ack?: AckFn) => {
     try {
       if (!roomId || !messageId) return ack?.({ ok: false, error: 'roomId and messageId required' });
 
@@ -555,26 +560,21 @@ export function registerMessageHandlers(socket, io, { joined }) {
         msg.deliveredAt = new Date();
         await msg.save();
 
-        io.to(roomId).emit('message:delivered', {
+        const deliveredPayload = {
           roomId,
           messageId: msg._id.toString(),
           deliveredTo: socket.user.id,
           deliveredAt: msg.deliveredAt,
-        });
-
+        };
+        io.to(roomId).emit('message:delivered', deliveredPayload);
         if (msg.sender) {
-          io.to(`user:${msg.sender.toString()}`).emit('message:delivered', {
-            roomId,
-            messageId: msg._id.toString(),
-            deliveredTo: socket.user.id,
-            deliveredAt: msg.deliveredAt,
-          });
+          io.to(`user:${msg.sender.toString()}`).emit('message:delivered', deliveredPayload);
         }
       }
 
       ack?.({ ok: true });
-    } catch (err: any) {
-      ack?.({ ok: false, error: err.message });
+    } catch (err) {
+      ack?.({ ok: false, error: getErrorMessage(err) });
     }
   });
 }
