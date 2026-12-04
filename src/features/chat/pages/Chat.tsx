@@ -19,6 +19,7 @@ import { useCall } from '../../../shared/context/CallContext';
 import { useTheme } from '../../../shared/hooks/useTheme';
 import { NotificationsPanel } from '../../notifications/components/NotificationsPanel';
 import { NotificationsMainView } from '../../notifications/components/NotificationsMainView';
+import type { NotificationFilter } from '../../notifications/utils/notificationHelpers';
 import { formatBadgeCount } from '../../../shared/utils/dateUtils';
 import { useToast } from '../../../shared/context/ToastContext';
 import { useAuth } from '../../../shared/context/AuthContext';
@@ -35,7 +36,7 @@ export default function Chat() {
   const { setUser } = useAuth();
   const toastCtx = useToast();
   const showToast = toastCtx?.showToast;
-  const [notifFilter, setNotifFilter] = useState('all');
+  const [notifFilter, setNotifFilter] = useState<NotificationFilter>('all');
   const {
     user, logout, rooms, roomsLoading, currentRoom, displayMessages, online, members,
     showMembers, setShowMembers, showPresence, setShowPresence,
@@ -524,7 +525,7 @@ export default function Chat() {
                 notifications={notifications}
                 unreadCount={unreadCount}
                 activeFilter={notifFilter}
-                onSelectFilter={(f: string) => setNotifFilter(f)}
+                onSelectFilter={setNotifFilter}
                 onMarkAllRead={markAllRead}
                 onClearAll={clearAllNotifications}
               />
@@ -591,7 +592,7 @@ export default function Chat() {
                 notifications={notifications}
                 unreadCount={unreadCount}
                 filter={notifFilter}
-                onSelectFilter={(f: string) => setNotifFilter(f)}
+                onSelectFilter={setNotifFilter}
                 onMarkRead={markRead}
                 onDeleteNotif={deleteNotification}
                 onMarkAllRead={markAllRead}

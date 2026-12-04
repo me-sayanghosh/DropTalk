@@ -1,6 +1,58 @@
 import { useState } from 'react';
-import { MessageSquare, Phone, Bell } from 'lucide-react';
+import { MessageSquare, Phone, Bell, ArrowLeft, Search } from 'lucide-react';
 import { formatCardTime } from '../../../shared/utils/dateUtils';
+import {
+  filterNotifications,
+  getNotificationFilterCounts,
+  type NotificationFilter,
+} from '../utils/notificationHelpers';
+import type { NotificationItem } from '../../../types';
+
+interface NotificationsMainViewProps {
+  notifications?: NotificationItem[];
+  unreadCount?: number;
+  filter?: NotificationFilter;
+  onSelectFilter?: (filter: NotificationFilter) => void;
+  onMarkRead?: (id: string) => void;
+  onDeleteNotif?: (id: string) => void;
+  onMarkAllRead?: () => void;
+  onClearAll?: () => void;
+  onNavigateToRoom?: (roomId: string) => void;
+  onBack?: () => void;
+}
+
+const FILTER_TABS: Array<{ key: NotificationFilter; label: string }> = [
+  { key: 'all', label: 'All' },
+  { key: 'unread', label: 'Unread' },
+  { key: 'mention', label: 'Mentions' },
+  { key: 'dm', label: 'DMs' },
+  { key: 'system', label: 'System' },
+];
+
+function TypeBadge({ type }: { type: string }) {
+  switch (type) {
+    case 'mention':
+      return <span className="notif-icon-badge mention">@</span>;
+    case 'dm':
+      return (
+        <span className="notif-icon-badge dm">
+          <MessageSquare size={14} />
+        </span>
+      );
+    case 'call':
+      return (
+        <span className="notif-icon-badge call">
+          <Phone size={14} />
+        </span>
+      );
+    default:
+      return (
+        <span className="notif-icon-badge info">
+          <Bell size={14} />
+        </span>
+      );
+  }
+}
 
 export function NotificationsMainView({
   notifications = [],
@@ -13,94 +65,34 @@ export function NotificationsMainView({
   onClearAll,
   onNavigateToRoom,
   onBack,
-}) {
+}: NotificationsMainViewProps) {
   const [search, setSearch] = useState('');
-  const [localFilter, setLocalFilter] = useState(filter);
+  const [localFilter, setLocalFilter] = useState<NotificationFilter>(filter);
 
   const activeFilter = onSelectFilter ? filter : localFilter;
-  const handleSelectFilter = (newFilter) => {
-    if (onSelectFilter) {
-      onSelectFilter(newFilter);
-    } else {
-      setLocalFilter(newFilter);
-    }
+  const handleSelectFilter = (newFilter: NotificationFilter) => {
+    if (onSelectFilter) onSelectFilter(newFilter);
+    else setLocalFilter(newFilter);
   };
 
-  const filterCounts = {
-    all: notifications.length,
-    unread: notifications.filter((n) => !n.read).length,
-    mention: notifications.filter((n) => n.type === 'mention').length,
-    dm: notifications.filter((n) => n.type === 'dm').length,
-    system: notifications.filter((n) => n.type === 'system' || n.type === 'info').length,
-  };
-
-  const filtered = notifications.filter((n) => {
-    if (activeFilter === 'unread' && n.read) return false;
-    if (activeFilter === 'mention' && n.type !== 'mention') return false;
-    if (activeFilter === 'dm' && n.type !== 'dm') return false;
-    if (activeFilter === 'system' && (n.type !== 'system' && n.type !== 'info')) return false;
-
-    if (!search.trim()) return true;
-    const q = search.toLowerCase();
-    return (
-      n.title?.toLowerCase().includes(q) ||
-      n.message?.toLowerCase().includes(q)
-    );
-  });
-
-  function getTypeIcon(type) {
-    switch (type) {
-      case 'mention':
-        return (
-          <span className="notif-icon-badge mention">
-            @
-          </span>
-        );
-      case 'dm':
-        return (
-          <span className="notif-icon-badge dm">
-            <MessageSquare size={14} />
-          </span>
-        );
-      case 'call':
-        return (
-          <span className="notif-icon-badge call">
-            <Phone size={14} />
-          </span>
-        );
-      default:
-        return (
-          <span className="notif-icon-badge info">
-            <Bell size={14} />
-          </span>
-        );
-    }
-  }
-
+  const filterCounts = getNotificationFilterCounts(notifications);
+  const filtered = filterNotifications(notifications, activeFilter, search);
   const effectiveUnread = unreadCount || filterCounts.unread;
 
   return (
     <div className="notif-main-view">
-      {/* Header Bar */}
       <header className="chat-header">
         <div className="header-left">
           {onBack && (
-            <button
-              className="mobile-back-btn"
-              onClick={onBack}
-              title="Back to Channels"
-            >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                <line x1="19" y1="12" x2="5" y2="12" />
-                <polyline points="12 19 5 12 12 5" />
-              </svg>
+            <button className="mobile-back-btn" onClick={onBack} title="Back to Channels">
+              <ArrowLeft size={20} strokeWidth={2.5} />
             </button>
           )}
-          <div className="header-avatar-badge" style={{ background: 'var(--color-yellow)', color: 'var(--color-black)' }}>
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-            </svg>
+          <div
+            className="header-avatar-badge"
+            style={{ background: 'var(--color-yellow)', color: 'var(--color-black)' }}
+          >
+            <Bell size={20} strokeWidth={2.2} />
           </div>
           <div className="header-room-info">
             <h2 className="header-room-name">Notifications</h2>
@@ -132,75 +124,50 @@ export function NotificationsMainView({
         </div>
       </header>
 
-      {/* Embedded Controls: Search Bar & Filter Tabs */}
       <div className="notif-controls-wrapper">
         <div className="notif-search-bar">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
-          </svg>
+          <Search size={14} strokeWidth={2} />
           <input
             placeholder="Search notifications..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
           {search && (
-            <button className="notif-search-clear" onClick={() => setSearch('')}>&times;</button>
+            <button className="notif-search-clear" onClick={() => setSearch('')}>
+              &times;
+            </button>
           )}
         </div>
 
         <div className="notif-tabs">
-          <button
-            className={`notif-tab ${activeFilter === 'all' ? 'active' : ''}`}
-            onClick={() => handleSelectFilter('all')}
-          >
-            <span>All</span>
-            <span className="notif-tab-count">{filterCounts.all}</span>
-          </button>
-          <button
-            className={`notif-tab ${activeFilter === 'unread' ? 'active' : ''}`}
-            onClick={() => handleSelectFilter('unread')}
-          >
-            <span>Unread</span>
-            {filterCounts.unread > 0 && (
-              <span className="notif-tab-count unread">{filterCounts.unread}</span>
-            )}
-          </button>
-          <button
-            className={`notif-tab ${activeFilter === 'mention' ? 'active' : ''}`}
-            onClick={() => handleSelectFilter('mention')}
-          >
-            <span>Mentions</span>
-            <span className="notif-tab-count">{filterCounts.mention}</span>
-          </button>
-          <button
-            className={`notif-tab ${activeFilter === 'dm' ? 'active' : ''}`}
-            onClick={() => handleSelectFilter('dm')}
-          >
-            <span>DMs</span>
-            <span className="notif-tab-count">{filterCounts.dm}</span>
-          </button>
-          <button
-            className={`notif-tab ${activeFilter === 'system' ? 'active' : ''}`}
-            onClick={() => handleSelectFilter('system')}
-          >
-            <span>System</span>
-            <span className="notif-tab-count">{filterCounts.system}</span>
-          </button>
+          {FILTER_TABS.map(({ key, label }) => {
+            const count = filterCounts[key];
+            return (
+              <button
+                key={key}
+                className={`notif-tab ${activeFilter === key ? 'active' : ''}`}
+                onClick={() => handleSelectFilter(key)}
+              >
+                <span>{label}</span>
+                {key === 'unread' ? (
+                  count > 0 && <span className="notif-tab-count unread">{count}</span>
+                ) : (
+                  <span className="notif-tab-count">{count}</span>
+                )}
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* Main List Body */}
       <div className="notif-feed-list">
         {filtered.length === 0 ? (
           <div className="notif-empty-card">
             <div className="notif-empty-icon-wrap">
-              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-                <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-              </svg>
+              <Bell size={36} strokeWidth={2} />
             </div>
             <h4>No Notifications Found</h4>
-            <p>You're all caught up! New mentions, direct messages, and call alerts will appear here.</p>
+            <p>You&apos;re all caught up! New mentions, direct messages, and call alerts will appear here.</p>
           </div>
         ) : (
           filtered.map((item) => {
@@ -216,7 +183,7 @@ export function NotificationsMainView({
                 }}
               >
                 <div className="notif-card-left">
-                  {getTypeIcon(item.type)}
+                  <TypeBadge type={item.type} />
                 </div>
 
                 <div className="notif-card-content">
@@ -228,9 +195,7 @@ export function NotificationsMainView({
                   <p className="notif-item-body">{item.message}</p>
 
                   <div className="notif-card-footer">
-                    {!item.read && (
-                      <span className="notif-unread-dot">● New</span>
-                    )}
+                    {!item.read && <span className="notif-unread-dot">● New</span>}
 
                     <div className="notif-card-actions">
                       {!item.read && (

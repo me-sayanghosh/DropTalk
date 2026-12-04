@@ -1,4 +1,25 @@
-import { useState } from 'react';
+import {
+  getNotificationFilterCounts,
+  type NotificationFilter,
+} from '../utils/notificationHelpers';
+import type { NotificationItem } from '../../../types';
+
+interface NotificationsPanelProps {
+  notifications?: NotificationItem[];
+  unreadCount?: number;
+  activeFilter?: NotificationFilter;
+  onSelectFilter: (filter: NotificationFilter) => void;
+  onMarkAllRead?: () => void;
+  onClearAll?: () => void;
+}
+
+const FILTER_OPTIONS: Array<{ key: NotificationFilter; label: string }> = [
+  { key: 'all', label: 'All Activity' },
+  { key: 'unread', label: 'Unread' },
+  { key: 'mention', label: 'Mentions (@)' },
+  { key: 'dm', label: 'Direct Messages' },
+  { key: 'system', label: 'System & Alerts' },
+];
 
 export function NotificationsPanel({
   notifications = [],
@@ -7,16 +28,8 @@ export function NotificationsPanel({
   onSelectFilter,
   onMarkAllRead,
   onClearAll,
-}) {
-  const [search, setSearch] = useState('');
-
-  const filterCounts = {
-    all: notifications.length,
-    unread: notifications.filter((n) => !n.read).length,
-    mention: notifications.filter((n) => n.type === 'mention').length,
-    dm: notifications.filter((n) => n.type === 'dm').length,
-    system: notifications.filter((n) => n.type === 'system' || n.type === 'info').length,
-  };
+}: NotificationsPanelProps) {
+  const filterCounts = getNotificationFilterCounts(notifications);
 
   return (
     <div className="notif-panel">
@@ -39,47 +52,19 @@ export function NotificationsPanel({
         </div>
       </div>
 
-      {/* Filter Tabs */}
       <div className="notif-filter-list">
-        <button
-          className={`notif-filter-item ${activeFilter === 'all' ? 'active' : ''}`}
-          onClick={() => onSelectFilter('all')}
-        >
-          <span className="filter-label">All Activity</span>
-          <span className="filter-count">{filterCounts.all}</span>
-        </button>
-
-        <button
-          className={`notif-filter-item ${activeFilter === 'unread' ? 'active' : ''}`}
-          onClick={() => onSelectFilter('unread')}
-        >
-          <span className="filter-label">Unread</span>
-          <span className={`filter-count ${unreadCount > 0 ? 'unread' : ''}`}>{filterCounts.unread}</span>
-        </button>
-
-        <button
-          className={`notif-filter-item ${activeFilter === 'mention' ? 'active' : ''}`}
-          onClick={() => onSelectFilter('mention')}
-        >
-          <span className="filter-label">Mentions (@)</span>
-          <span className="filter-count">{filterCounts.mention}</span>
-        </button>
-
-        <button
-          className={`notif-filter-item ${activeFilter === 'dm' ? 'active' : ''}`}
-          onClick={() => onSelectFilter('dm')}
-        >
-          <span className="filter-label">Direct Messages</span>
-          <span className="filter-count">{filterCounts.dm}</span>
-        </button>
-
-        <button
-          className={`notif-filter-item ${activeFilter === 'system' ? 'active' : ''}`}
-          onClick={() => onSelectFilter('system')}
-        >
-          <span className="filter-label">System & Alerts</span>
-          <span className="filter-count">{filterCounts.system}</span>
-        </button>
+        {FILTER_OPTIONS.map(({ key, label }) => (
+          <button
+            key={key}
+            className={`notif-filter-item ${activeFilter === key ? 'active' : ''}`}
+            onClick={() => onSelectFilter(key)}
+          >
+            <span className="filter-label">{label}</span>
+            <span className={`filter-count ${key === 'unread' && unreadCount > 0 ? 'unread' : ''}`}>
+              {filterCounts[key]}
+            </span>
+          </button>
+        ))}
       </div>
     </div>
   );
