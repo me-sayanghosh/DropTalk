@@ -35,8 +35,9 @@ export interface User {
   _id?: string;
   username: string;
   name?: string;
-  email: string;
+  email?: string;
   profileImage?: string;
+  avatar?: string;
   needsUsername?: boolean;
   googleId?: string;
   customStatus?: CustomStatus;
