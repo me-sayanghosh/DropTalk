@@ -1,7 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import type { Socket } from 'socket.io-client';
 import { useAuth } from '../../../shared/context/AuthContext';
 import { api } from '../../../shared/utils/api';
 import { getSocket, sendDMMessageHttp, isSocketConnected } from '../../../shared/utils';
+import { onSocketChange } from '../../../shared/utils/socket';
 import { cacheManager } from '../../../shared/utils/cacheManager';
 import { Room, Message, Attachment, Reaction } from '../../../types';
 
@@ -24,6 +26,20 @@ export default function useDM() {
   const [dmMessages, setDmMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
+  const [activeSocket, setActiveSocket] = useState<Socket | null>(() => getSocket());
+
+  useEffect(() => {
+    const unsubscribe = onSocketChange((sock) => {
+      setActiveSocket(sock);
+    });
+    setActiveSocket(getSocket());
+    return unsubscribe;
+  }, []);
+
+  const conversationsRef = useRef<Room[]>(conversations);
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
 
   const dmMessagesRef = useRef<Message[]>(dmMessages);
   useEffect(() => {
@@ -214,30 +230,49 @@ export default function useDM() {
 
   const acceptDM = useCallback(async (roomId: string) => {
     const roomIdStr = roomId.toString();
+    const prevConvo = conversationsRef.current.find((c) => getId(c) === roomIdStr);
     const { data } = await api.post(`/dm/${roomIdStr}/accept`);
-    setCurrentDM(data.room);
+    setCurrentDM((prev) =>
+      prev && getId(prev) === roomIdStr
+        ? {
+            ...prev,
+            ...data.room,
+            partner: data.room?.partner || prev.partner || prevConvo?.partner,
+            dmStatus: 'accepted',
+          }
+        : {
+            ...data.room,
+            partner: data.room?.partner || prevConvo?.partner,
+            dmStatus: 'accepted',
+          }
+    );
     setConversations((prev) =>
       prev.map((c) => (getId(c) === roomIdStr ? { ...c, dmStatus: 'accepted' } : c))
     );
-    setPendingCount((n) => Math.max(0, n - 1));
-  }, []);
+    if (prevConvo && prevConvo.dmStatus === 'pending' && prevConvo.dmInitiator !== user?.id) {
+      setPendingCount((n) => Math.max(0, n - 1));
+    }
+  }, [user?.id]);
 
   const removeDM = useCallback(
     async (roomId: string) => {
       const roomIdStr = roomId.toString();
+      const prevConvo = conversationsRef.current.find((c) => getId(c) === roomIdStr);
       await api.delete(`/dm/${roomIdStr}`);
       setConversations((prev) => prev.filter((c) => getId(c) !== roomIdStr));
       if (getId(currentDM) === roomIdStr) {
         setCurrentDM(null);
         setDmMessages([]);
       }
-      setPendingCount((n) => Math.max(0, n - 1));
+      if (prevConvo && prevConvo.dmStatus === 'pending' && prevConvo.dmInitiator !== user?.id) {
+        setPendingCount((n) => Math.max(0, n - 1));
+      }
     },
-    [currentDM]
+    [currentDM, user?.id]
   );
 
   useEffect(() => {
-    const socket = getSocket();
+    const socket = activeSocket || getSocket();
     if (!socket) return;
     const activeDmId = getId(currentDM);
 
@@ -406,7 +441,7 @@ export default function useDM() {
       socket.off('dm:accepted', onDMAccepted);
       socket.off('dm:removed', onDMRemoved);
     };
-  }, [currentDM, user?.id, fetchConversations]);
+  }, [activeSocket, currentDM, user?.id, fetchConversations]);
 
   useEffect(() => {
     if (user) fetchConversations();

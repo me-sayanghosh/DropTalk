@@ -13,6 +13,7 @@ import {
   showDesktopNotification,
   STORAGE_KEYS,
 } from '../../../shared/utils';
+import { onSocketChange } from '../../../shared/utils/socket';
 import {
   getPublicKeyJwk,
   encryptRoomKey,
@@ -129,6 +130,21 @@ export default function useChat() {
   const [mentionAlerts, setMentionAlerts] = useState<MentionAlert[]>([]);
 
   const socketRef = useRef<Socket | null>(null);
+  const [activeSocket, setActiveSocket] = useState<Socket | null>(() => getSocket());
+  useEffect(() => {
+    const unsubscribe = onSocketChange((sock) => {
+      socketRef.current = sock;
+      setActiveSocket(sock);
+    });
+    const current = getSocket();
+    socketRef.current = current;
+    setActiveSocket(current);
+    return unsubscribe;
+  }, []);
+  const roomsRef = useRef<Room[]>(rooms);
+  useEffect(() => {
+    roomsRef.current = rooms;
+  }, [rooms]);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isTypingRef = useRef(false);
@@ -337,7 +353,7 @@ export default function useChat() {
   }
 
   useEffect(() => {
-    const socket = getSocket();
+    const socket = activeSocket || getSocket();
     if (!socket) return;
     socketRef.current = socket;
 
@@ -345,13 +361,23 @@ export default function useChat() {
       socket.emit('room:join', { roomId: currentRoomRef.current });
     }
 
-    onReconnect(() => {
+    const unsubReconnect = onReconnect(() => {
       if (currentRoomRef.current) {
         getSocket()?.emit('room:join', { roomId: currentRoomRef.current });
       }
     });
 
-    socket.on('message:new', ({ roomId, message }: { roomId: string; message: Message }) => {
+    socket.emit('presence:request-map', (map: Record<string, PresenceMapRecord>) => {
+      if (map) {
+        const enriched: Record<string, PresenceMapRecord> = {};
+        for (const [uid, pres] of Object.entries(map)) {
+          enriched[uid] = { ...pres, username: pres.username || uid.slice(0, 8) };
+        }
+        setPresenceMap(enriched);
+      }
+    });
+
+    const onMessageNew = ({ roomId, message }: { roomId: string; message: Message }) => {
       const senderId = extractMessageSenderId(message);
       const isMine = senderId === userRef.current?.id;
 
@@ -414,16 +440,16 @@ export default function useChat() {
         // Increment unread count for rooms not currently open
         setUnreadCounts((prev) => ({ ...prev, [roomId]: (prev[roomId] || 0) + 1 }));
       }
-    });
+    };
 
     // @mention notifications
-    socket.on('message:mention', (alert: MentionAlert) => {
+    const onMessageMention = (alert: MentionAlert) => {
       setMentionAlerts((prev) => [alert, ...prev].slice(0, 50));
       // Also bump unread count for the mentioned room if not active
       if (alert.roomId !== currentRoomRef.current) {
         setUnreadCounts((prev) => ({ ...prev, [alert.roomId]: (prev[alert.roomId] || 0) + 1 }));
       }
-    });
+    };
 
     const applyPinnedState = ({ roomId, pinnedMessages }: { roomId: string; pinnedMessages: string[] }) => {
       setRooms((prev) => prev.map((r) => (r.id === roomId ? { ...r, pinnedMessages } : r)));
@@ -432,14 +458,14 @@ export default function useChat() {
       }
     };
 
-    socket.on('room:online', ({ roomId, online: onlineUsers, members: roomMembers }: { roomId: string; online: OnlineUser[]; members?: RoomMember[] }) => {
+    const onRoomOnline = ({ roomId, online: onlineUsers, members: roomMembers }: { roomId: string; online: OnlineUser[]; members?: RoomMember[] }) => {
       if (roomId === currentRoomRef.current) {
         setOnline(onlineUsers);
         if (roomMembers) setMembers(roomMembers);
       }
-    });
+    };
 
-    socket.on('message:edited', async ({ roomId, messageId, text, edited, editedAt }: { roomId: string; messageId: string; text: string; edited: boolean; editedAt: string }) => {
+    const onMessageEdited = async ({ roomId, messageId, text, edited, editedAt }: { roomId: string; messageId: string; text: string; edited: boolean; editedAt: string }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) =>
           prev.map((m) => (m.id === messageId ? { ...m, text, edited, editedAt } : m)),
@@ -465,12 +491,9 @@ export default function useChat() {
           });
         }
       }
-    });
+    };
 
-    socket.on('message:pinned', applyPinnedState);
-    socket.on('message:unpinned', applyPinnedState);
-
-    socket.on('message:deleted', ({ roomId, messageId }: { roomId: string; messageId: string }) => {
+    const onMessageDeleted = ({ roomId, messageId }: { roomId: string; messageId: string }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) =>
           prev.map((m) => (m.id === messageId ? { ...m, deleted: true, text: '' } : m)),
@@ -481,29 +504,29 @@ export default function useChat() {
           return n;
         });
       }
-    });
+    };
 
-    socket.on('message:deleted-for-me', ({ roomId, messageId }: { roomId: string; messageId: string }) => {
+    const onMessageDeletedForMe = ({ roomId, messageId }: { roomId: string; messageId: string }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) => prev.filter((m) => m.id !== messageId));
       }
-    });
+    };
 
-    socket.on('message:reaction', ({ roomId, messageId, reactions }: { roomId: string; messageId: string; reactions: Reaction[] }) => {
+    const onMessageReaction = ({ roomId, messageId, reactions }: { roomId: string; messageId: string; reactions: Reaction[] }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) =>
           prev.map((m) => (m.id === messageId ? { ...m, reactions } : m)),
         );
       }
-    });
+    };
 
-    socket.on('room:user-kicked', ({ roomId, userId }: { roomId: string; userId: string }) => {
+    const onRoomUserKicked = ({ roomId, userId }: { roomId: string; userId: string }) => {
       if (roomId === currentRoomRef.current) {
         setMembers((prev) => prev.filter((m) => m.user !== userId));
       }
-    });
+    };
 
-    socket.on('room:kicked', ({ roomId }: { roomId: string }) => {
+    const onRoomKicked = ({ roomId }: { roomId: string }) => {
       if (roomId === currentRoomRef.current) {
         setCurrentRoom(null);
         setMessages([]);
@@ -518,24 +541,24 @@ export default function useChat() {
         clearRoomKey(roomId);
         fetchRooms();
       }
-    });
+    };
 
-    socket.on('user:typing', ({ roomId, user: typingUser }: { roomId: string; user: { id: string; username: string } }) => {
+    const onUserTyping = ({ roomId, user: typingUser }: { roomId: string; user: { id: string; username: string } }) => {
       if (roomId === currentRoomRef.current && typingUser.id !== userRef.current?.id) {
         setTypingUsers((prev) => {
           if (prev.find((u) => u.userId === typingUser.id)) return prev;
           return [...prev, { userId: typingUser.id, username: typingUser.username }];
         });
       }
-    });
+    };
 
-    socket.on('user:stopped-typing', ({ roomId, userId }: { roomId: string; userId: string }) => {
+    const onUserStoppedTyping = ({ roomId, userId }: { roomId: string; userId: string }) => {
       if (roomId === currentRoomRef.current) {
         setTypingUsers((prev) => prev.filter((u) => u.userId !== userId));
       }
-    });
+    };
 
-    socket.on('message:delivered', ({ roomId, messageId }: { roomId: string; messageId: string }) => {
+    const onMessageDelivered = ({ roomId, messageId }: { roomId: string; messageId: string }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) =>
           prev.map((m) =>
@@ -545,9 +568,9 @@ export default function useChat() {
           ),
         );
       }
-    });
+    };
 
-    socket.on('message:read', ({ roomId, userId, lastReadMessageId }: { roomId: string; userId: string; lastReadMessageId: string }) => {
+    const onMessageRead = ({ roomId, userId, lastReadMessageId }: { roomId: string; userId: string; lastReadMessageId: string }) => {
       if (roomId === currentRoomRef.current) {
         setReadReceipts((prev) => ({ ...prev, [userId]: lastReadMessageId }));
         if (userId === userRef.current?.id) {
@@ -562,9 +585,9 @@ export default function useChat() {
           );
         }
       }
-    });
+    };
 
-    socket.on('presence:update', ({ userId, status, currentRoom: room, customStatus }: { userId: string; status: PresenceEntry['status']; currentRoom?: string; customStatus?: PresenceEntry['customStatus'] }) => {
+    const onPresenceUpdate = ({ userId, status, currentRoom: room, customStatus }: { userId: string; status: PresenceEntry['status']; currentRoom?: string; customStatus?: PresenceEntry['customStatus'] }) => {
       setPresenceMap((prev) => ({
         ...prev,
         [userId]: {
@@ -575,9 +598,9 @@ export default function useChat() {
           customStatus: customStatus !== undefined ? customStatus : prev[userId]?.customStatus,
         },
       }));
-    });
+    };
 
-    socket.on('room:key-share-request', async ({ roomId, requesterId, requesterPublicKeyJwk }: { roomId: string; requesterId: string; requesterPublicKeyJwk?: JsonWebKey }) => {
+    const onKeyShareRequest = async ({ roomId, requesterId, requesterPublicKeyJwk }: { roomId: string; requesterId: string; requesterPublicKeyJwk?: JsonWebKey }) => {
       const aesKey = getRoomKey(roomId);
       if (!aesKey || !requesterPublicKeyJwk) return;
       try {
@@ -590,9 +613,9 @@ export default function useChat() {
       } catch (err) {
         console.error('[crypto] key share failed:', err);
       }
-    });
+    };
 
-    socket.on('room:request-granted', ({ roomId, userId }: { roomId: string; userId: string }) => {
+    const onRequestGranted = ({ roomId, userId }: { roomId: string; userId: string }) => {
       if (userId === userRef.current?.id) {
         setMemberRooms((prev) => new Set([...prev, roomId]));
         setPendingRooms((prev) => {
@@ -602,9 +625,9 @@ export default function useChat() {
         });
         fetchRooms();
       }
-    });
+    };
 
-    socket.on('room:request-denied', ({ roomId, userId }: { roomId: string; userId: string }) => {
+    const onRequestDenied = ({ roomId, userId }: { roomId: string; userId: string }) => {
       if (userId === userRef.current?.id) {
         setPendingRooms((prev) => {
           const next = new Set(prev);
@@ -612,37 +635,58 @@ export default function useChat() {
           return next;
         });
       }
-    });
+    };
 
-    socket.on('room:auto-join', ({ roomId }: { roomId: string }) => {
-      const room = rooms.find((r) => r.id === roomId);
+    const onAutoJoin = ({ roomId }: { roomId: string }) => {
+      const room = roomsRef.current.find((r) => r.id === roomId);
       if (room) selectRoom(room);
-    });
+    };
+
+    socket.on('message:new', onMessageNew);
+    socket.on('message:mention', onMessageMention);
+    socket.on('room:online', onRoomOnline);
+    socket.on('message:edited', onMessageEdited);
+    socket.on('message:pinned', applyPinnedState);
+    socket.on('message:unpinned', applyPinnedState);
+    socket.on('message:deleted', onMessageDeleted);
+    socket.on('message:deleted-for-me', onMessageDeletedForMe);
+    socket.on('message:reaction', onMessageReaction);
+    socket.on('room:user-kicked', onRoomUserKicked);
+    socket.on('room:kicked', onRoomKicked);
+    socket.on('user:typing', onUserTyping);
+    socket.on('user:stopped-typing', onUserStoppedTyping);
+    socket.on('message:delivered', onMessageDelivered);
+    socket.on('message:read', onMessageRead);
+    socket.on('presence:update', onPresenceUpdate);
+    socket.on('room:key-share-request', onKeyShareRequest);
+    socket.on('room:request-granted', onRequestGranted);
+    socket.on('room:request-denied', onRequestDenied);
+    socket.on('room:auto-join', onAutoJoin);
 
     return () => {
-      socket.off('message:new');
-      socket.off('room:online');
-      socket.off('message:deleted');
-      socket.off('message:deleted-for-me');
-      socket.off('message:reaction');
-      socket.off('room:user-kicked');
-      socket.off('room:kicked');
-      socket.off('user:typing');
-      socket.off('user:stopped-typing');
-      socket.off('message:delivered');
-      socket.off('message:read');
-      socket.off('presence:update');
-      socket.off('room:key-receive');
-      socket.off('room:key-share-request');
-      socket.off('room:request-granted');
-      socket.off('room:request-denied');
-      socket.off('room:auto-join');
-      socket.off('message:mention');
-      socket.off('message:edited');
-      socket.off('message:pinned');
-      socket.off('message:unpinned');
+      unsubReconnect();
+      socket.off('message:new', onMessageNew);
+      socket.off('message:mention', onMessageMention);
+      socket.off('room:online', onRoomOnline);
+      socket.off('message:edited', onMessageEdited);
+      socket.off('message:pinned', applyPinnedState);
+      socket.off('message:unpinned', applyPinnedState);
+      socket.off('message:deleted', onMessageDeleted);
+      socket.off('message:deleted-for-me', onMessageDeletedForMe);
+      socket.off('message:reaction', onMessageReaction);
+      socket.off('room:user-kicked', onRoomUserKicked);
+      socket.off('room:kicked', onRoomKicked);
+      socket.off('user:typing', onUserTyping);
+      socket.off('user:stopped-typing', onUserStoppedTyping);
+      socket.off('message:delivered', onMessageDelivered);
+      socket.off('message:read', onMessageRead);
+      socket.off('presence:update', onPresenceUpdate);
+      socket.off('room:key-share-request', onKeyShareRequest);
+      socket.off('room:request-granted', onRequestGranted);
+      socket.off('room:request-denied', onRequestDenied);
+      socket.off('room:auto-join', onAutoJoin);
     };
-  }, [user, rooms]);
+  }, [user?.id, activeSocket]);
 
   useEffect(() => {
     const unsub = onReconnect(async () => {
@@ -683,19 +727,6 @@ export default function useChat() {
         // backfill failed, will retry on next reconnect
       }
     });
-
-    const socket = getSocket();
-    if (socket) {
-      socket.emit('presence:request-map', (map: Record<string, PresenceMapRecord>) => {
-        if (map) {
-          const enriched: Record<string, PresenceMapRecord> = {};
-          for (const [userId, pres] of Object.entries(map)) {
-            enriched[userId] = { ...pres, username: pres.username || userId.slice(0, 8) };
-          }
-          setPresenceMap(enriched);
-        }
-      });
-    }
 
     return () => {
       unsub();
