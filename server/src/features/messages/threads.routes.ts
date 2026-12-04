@@ -71,7 +71,11 @@ async function handlePostThreadReply(req: Request, res: Response) {
     if (!parent) return res.status(404).json({ error: 'parent message not found' });
 
     if (clientMsgId) {
-      const existing = await Message.findOne({ clientMsgId }).populate('sender', 'username profileImage');
+      const existing = await Message.findOne({
+        room: roomId,
+        sender: req.user.id,
+        clientMsgId: String(clientMsgId),
+      }).populate('sender', 'username profileImage');
       if (existing) {
         return res.json({ ok: true, message: existing.toClient() });
       }

@@ -170,4 +170,43 @@ describe('Messages API', () => {
     const getRes = await request('GET', `/api/rooms/${room._id}/messages`, token);
     expect(getRes.body.messages.find((m: any) => m.id === msg._id.toString())).toBeUndefined();
   });
+
+  test('Rejects cross-room replyTo and scopes clientMsgId per (room, sender)', async () => {
+    const token = makeToken(senderUser);
+    const otherUser = await User.create({ username: `other_${Date.now()}`, email: `other_${Date.now()}@test.com` });
+    const otherToken = makeToken(otherUser);
+
+    const secretRoom = await Room.create({
+      name: `secret-msg-${Date.now()}`,
+      createdBy: otherUser._id,
+      type: 'private',
+      members: [{ user: otherUser._id, role: 'owner', joinedAt: new Date(), muted: false }],
+    });
+    const publicRoom = await Room.create({
+      name: `public-msg-${Date.now()}`,
+      createdBy: senderUser._id,
+      type: 'public',
+      members: [{ user: senderUser._id, role: 'owner', joinedAt: new Date(), muted: false }],
+    });
+
+    const sharedClientId = `shared-cid-${Date.now()}`;
+    const secretPost = await request('POST', `/api/rooms/${secretRoom._id}/messages`, otherToken, {
+      text: 'Top secret message',
+      clientMsgId: sharedClientId,
+    });
+    expect(secretPost.status).toBe(201);
+
+    const crossReply = await request('POST', `/api/rooms/${publicRoom._id}/messages`, token, {
+      text: 'Trying to leak reply',
+      replyTo: secretPost.body.message.id,
+    });
+    expect(crossReply.status).toBe(404);
+
+    const sameClientIdInPublic = await request('POST', `/api/rooms/${publicRoom._id}/messages`, token, {
+      text: 'My public message',
+      clientMsgId: sharedClientId,
+    });
+    expect(sameClientIdInPublic.status).toBe(201);
+    expect(sameClientIdInPublic.body.message.text).toBe('My public message');
+  });
 });

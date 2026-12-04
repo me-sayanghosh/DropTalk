@@ -47,8 +47,16 @@ async function checkDMBlockStatus(
   return false;
 }
 
-async function findExistingDMMessage(clientMsgId: string, fallbackUser: { id: string; username: string }) {
-  const existing = await Message.findOne({ clientMsgId }).populate('sender', 'username profileImage');
+async function findExistingDMMessage(
+  roomId: string,
+  senderId: string,
+  clientMsgId: string,
+  fallbackUser: { id: string; username: string },
+) {
+  const existing = await Message.findOne({ room: roomId, sender: senderId, clientMsgId }).populate(
+    'sender',
+    'username profileImage',
+  );
   if (!existing) return null;
   const client = existing.toClient();
   return {
@@ -321,7 +329,12 @@ router.get('/:roomId/messages', async (req, res) => {
     const filtered = messages.filter((m) => !m.deletedFor.some((id) => id.toString() === userId));
     const replyIds = filtered.map((m) => m.replyTo).filter(Boolean);
     const replyDocs = replyIds.length
-      ? await Message.find({ _id: { $in: replyIds } })
+      ? await Message.find({
+          _id: { $in: replyIds },
+          room: roomId,
+          deleted: { $ne: true },
+          deletedFor: { $ne: userId },
+        })
           .populate<{ sender: { username?: string } | null }>('sender', 'username')
           .lean()
       : [];
@@ -390,10 +403,28 @@ router.post('/:roomId/messages', async (req, res) => {
     }
 
     if (clientMsgId) {
-      const existingPayload = await findExistingDMMessage(String(clientMsgId), req.user);
+      const existingPayload = await findExistingDMMessage(roomId, userId, String(clientMsgId), req.user);
       if (existingPayload) {
         return res.json({ ok: true, message: existingPayload });
       }
+    }
+
+    let validReplyTo: string | null = null;
+    if (replyTo) {
+      const replyStr = String(replyTo);
+      if (!mongoose.Types.ObjectId.isValid(replyStr)) {
+        return res.status(400).json({ error: 'invalid replyTo message id' });
+      }
+      const replyExists = await Message.exists({
+        _id: replyStr,
+        room: roomId,
+        deleted: { $ne: true },
+        deletedFor: { $ne: userId },
+      });
+      if (!replyExists) {
+        return res.status(404).json({ error: 'reply target not found in this DM' });
+      }
+      validReplyTo = replyStr;
     }
 
     const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
@@ -405,7 +436,7 @@ router.post('/:roomId/messages', async (req, res) => {
       text: trimmedText,
       attachments: Array.isArray(attachments) ? attachments : [],
       clientMsgId: clientMsgId || null,
-      replyTo: replyTo || null,
+      replyTo: validReplyTo,
       deliveryStatus: 'sent',
       expiresAt,
       isVoiceNote: !!isVoiceNote,
@@ -455,7 +486,12 @@ router.post('/:roomId/messages', async (req, res) => {
     res.status(201).json({ ok: true, message: payload });
   } catch (err) {
     if ((err as { code?: number }).code === 11000 && req.body?.clientMsgId) {
-      const existingPayload = await findExistingDMMessage(String(req.body.clientMsgId), req.user);
+      const existingPayload = await findExistingDMMessage(
+        String(req.params.roomId),
+        req.user.id,
+        String(req.body.clientMsgId),
+        req.user,
+      );
       if (existingPayload) {
         return res.json({ ok: true, message: existingPayload });
       }

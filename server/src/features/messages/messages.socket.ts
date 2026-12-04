@@ -30,9 +30,9 @@ async function resolveMentionIds(usernames: string[], senderId: string) {
   return users.map((u) => u._id).filter((id) => id.toString() !== senderId);
 }
 
-async function findIdempotentPayload(clientMsgId?: string | null) {
+async function findIdempotentPayload(roomId: string, senderId: string, clientMsgId?: string | null) {
   if (!clientMsgId) return null;
-  const existing = await Message.findOne({ clientMsgId }).lean();
+  const existing = await Message.findOne({ room: roomId, sender: senderId, clientMsgId }).lean();
   if (!existing) return null;
   return {
     ...existing,
@@ -150,10 +150,26 @@ export function registerMessageHandlers(
           }
         }
 
-        const existingPayload = await findIdempotentPayload(rawClientMsgId);
+        const existingPayload = await findIdempotentPayload(targetRoomId, socket.user.id, rawClientMsgId);
         if (existingPayload) {
           ack?.({ ok: true, message: existingPayload });
           return;
+        }
+
+        let validReplyTo: string | null = null;
+        if (replyTo) {
+          const replyStr = String(replyTo);
+          if (!mongoose.Types.ObjectId.isValid(replyStr)) {
+            throw new Error('invalid replyTo message id');
+          }
+          const replyExists = await Message.exists({
+            _id: replyStr,
+            room: targetRoomId,
+            deleted: { $ne: true },
+            deletedFor: { $ne: socket.user.id },
+          });
+          if (!replyExists) throw new Error('reply target not found in this room');
+          validReplyTo = replyStr;
         }
 
         await removeTyping(targetRoomId, socket.user.id);
@@ -169,7 +185,7 @@ export function registerMessageHandlers(
           text: trimmedText,
           attachments: hasAttachments ? attachments : [],
           clientMsgId: rawClientMsgId,
-          replyTo: replyTo || null,
+          replyTo: validReplyTo,
           forwardedFrom: forwardedFrom || null,
           mentions: mentionIds,
           deliveryStatus: 'sent',
@@ -238,7 +254,7 @@ export function registerMessageHandlers(
         ack?.({ ok: true, message: payload });
       } catch (err) {
         if ((err as { code?: number }).code === 11000) {
-          const existingPayload = await findIdempotentPayload(rawClientMsgId);
+          const existingPayload = await findIdempotentPayload(targetRoomId, socket.user.id, rawClientMsgId);
           if (existingPayload) {
             ack?.({ ok: true, message: existingPayload });
             return;
@@ -359,10 +375,26 @@ export function registerMessageHandlers(
         const parent = await Message.findOne({ _id: parentMessageId, room: roomId });
         if (!parent) throw new Error('parent message not found');
 
-        const existingPayload = await findIdempotentPayload(clientMsgId);
+        const existingPayload = await findIdempotentPayload(roomId, socket.user.id, clientMsgId);
         if (existingPayload) {
           ack?.({ ok: true, message: existingPayload });
           return;
+        }
+
+        let validReplyTo: string | null = null;
+        if (replyTo) {
+          const replyStr = String(replyTo);
+          if (!mongoose.Types.ObjectId.isValid(replyStr)) {
+            throw new Error('invalid replyTo message id');
+          }
+          const replyExists = await Message.exists({
+            _id: replyStr,
+            room: roomId,
+            deleted: { $ne: true },
+            deletedFor: { $ne: socket.user.id },
+          });
+          if (!replyExists) throw new Error('reply target not found in this room');
+          validReplyTo = replyStr;
         }
 
         const msg = await Message.create({
@@ -371,7 +403,7 @@ export function registerMessageHandlers(
           text: text.trim(),
           parentMessage: parentMessageId,
           clientMsgId: clientMsgId || null,
-          replyTo: replyTo || null,
+          replyTo: validReplyTo,
         });
 
         const payload = {
@@ -385,7 +417,7 @@ export function registerMessageHandlers(
         ack?.({ ok: true, message: payload });
       } catch (err) {
         if ((err as { code?: number }).code === 11000) {
-          const existingPayload = await findIdempotentPayload(clientMsgId);
+          const existingPayload = await findIdempotentPayload(roomId, socket.user.id, clientMsgId);
           if (existingPayload) {
             ack?.({ ok: true, message: existingPayload });
             return;

@@ -42,8 +42,16 @@ async function resolveMentionIds(usernames: string[], senderId: string) {
   return users.map((u) => u._id).filter((id) => id.toString() !== senderId);
 }
 
-async function findExistingByClientMsgId(clientMsgId: string, fallbackUser: { id: string; username: string }) {
-  const existing = await Message.findOne({ clientMsgId }).populate('sender', 'username profileImage');
+async function findExistingByClientMsgId(
+  roomId: string,
+  senderId: string,
+  clientMsgId: string,
+  fallbackUser: { id: string; username: string },
+) {
+  const existing = await Message.findOne({ room: roomId, sender: senderId, clientMsgId }).populate(
+    'sender',
+    'username profileImage',
+  );
   if (!existing) return null;
   const client = existing.toClient();
   return {
@@ -135,7 +143,12 @@ router.get('/:roomId/messages', async (req, res) => {
     const replyToIds = filtered.filter((m) => m.replyTo).map((m) => m.replyTo);
     const replyToMap: Record<string, ReplyToSummary> = {};
     if (replyToIds.length > 0) {
-      const replyToMsgs = await Message.find({ _id: { $in: replyToIds } })
+      const replyToMsgs = await Message.find({
+        _id: { $in: replyToIds },
+        room: roomId,
+        deleted: { $ne: true },
+        deletedFor: { $ne: req.user.id },
+      })
         .populate<{ sender: PopulatedSender | null }>('sender', 'username')
         .lean();
       for (const rm of replyToMsgs) {
@@ -267,10 +280,45 @@ router.post('/:roomId/messages', async (req, res) => {
     }
 
     if (clientMsgId) {
-      const existingPayload = await findExistingByClientMsgId(String(clientMsgId), req.user);
+      const existingPayload = await findExistingByClientMsgId(roomId, req.user.id, String(clientMsgId), req.user);
       if (existingPayload) {
         return res.json({ ok: true, message: existingPayload });
       }
+    }
+
+    let validReplyTo: string | null = null;
+    if (replyTo) {
+      const replyStr = String(replyTo);
+      if (!mongoose.Types.ObjectId.isValid(replyStr)) {
+        return res.status(400).json({ error: 'invalid replyTo message id' });
+      }
+      const replyExists = await Message.exists({
+        _id: replyStr,
+        room: roomId,
+        deleted: { $ne: true },
+        deletedFor: { $ne: req.user.id },
+      });
+      if (!replyExists) {
+        return res.status(404).json({ error: 'reply target not found in this room' });
+      }
+      validReplyTo = replyStr;
+    }
+
+    let validParent: string | null = null;
+    if (effectiveParent) {
+      const parentStr = String(effectiveParent);
+      if (!mongoose.Types.ObjectId.isValid(parentStr)) {
+        return res.status(400).json({ error: 'invalid parentMessage id' });
+      }
+      const parentExists = await Message.exists({
+        _id: parentStr,
+        room: roomId,
+        deleted: { $ne: true },
+      });
+      if (!parentExists) {
+        return res.status(404).json({ error: 'parent message not found in this room' });
+      }
+      validParent = parentStr;
     }
 
     const mentionIds = await resolveMentionIds(parseMentions(trimmedText), req.user.id);
@@ -283,8 +331,8 @@ router.post('/:roomId/messages', async (req, res) => {
       text: trimmedText,
       attachments: Array.isArray(attachments) ? attachments : [],
       clientMsgId: clientMsgId || null,
-      replyTo: replyTo || null,
-      parentMessage: effectiveParent,
+      replyTo: validReplyTo,
+      parentMessage: validParent,
       forwardedFrom: forwardedFrom || null,
       mentions: mentionIds,
       deliveryStatus: 'sent',
@@ -310,10 +358,10 @@ router.post('/:roomId/messages', async (req, res) => {
     const io = getIO();
     if (io) {
       io.to(roomId).emit('message:new', { roomId, message: payload });
-      if (effectiveParent) {
+      if (validParent) {
         io.to(roomId).emit('message:thread-reply', {
           roomId,
-          parentMessageId: effectiveParent.toString(),
+          parentMessageId: validParent,
           reply: payload,
         });
       }
@@ -365,7 +413,12 @@ router.post('/:roomId/messages', async (req, res) => {
   } catch (err) {
     const mongoErr = err as { code?: number };
     if (mongoErr.code === 11000 && req.body?.clientMsgId) {
-      const existingPayload = await findExistingByClientMsgId(String(req.body.clientMsgId), req.user);
+      const existingPayload = await findExistingByClientMsgId(
+        String(req.params.roomId),
+        req.user.id,
+        String(req.body.clientMsgId),
+        req.user,
+      );
       if (existingPayload) {
         return res.json({ ok: true, message: existingPayload });
       }

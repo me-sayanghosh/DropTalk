@@ -61,7 +61,10 @@ const messageSchema = new mongoose.Schema(
 );
 
 messageSchema.index({ room: 1, parentMessage: 1, createdAt: 1 });
-messageSchema.index({ clientMsgId: 1 }, { unique: true, sparse: true, partialFilterExpression: { clientMsgId: { $ne: null } } });
+messageSchema.index(
+  { room: 1, sender: 1, clientMsgId: 1 },
+  { unique: true, partialFilterExpression: { clientMsgId: { $type: 'string' } } }
+);
 messageSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 messageSchema.methods.toClient = function () {
