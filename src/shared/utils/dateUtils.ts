@@ -66,3 +66,28 @@ export function formatCardTime(dateInput?: string | number | Date | null): strin
   }
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
+
+export function formatMessageTime(dateInput?: string | number | Date | null): string {
+  if (!dateInput) return '';
+  const d = new Date(dateInput);
+  if (isNaN(d.getTime())) return '';
+  let h = d.getHours();
+  const m = d.getMinutes();
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  return `${h}:${String(m).padStart(2, '0')} ${ampm}`;
+}
+
+export function formatClockDuration(totalSeconds?: number | null): string {
+  if (!totalSeconds || totalSeconds <= 0) return '00:00';
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = Math.floor(totalSeconds % 60);
+  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
+export function formatDurationLabel(totalSeconds?: number | null): string {
+  if (!totalSeconds || totalSeconds <= 0) return '';
+  const m = Math.floor(totalSeconds / 60);
+  const s = Math.floor(totalSeconds % 60);
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}

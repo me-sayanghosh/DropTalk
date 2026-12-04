@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { api } from '../../../shared/utils/api';
+import { formatMessageTime } from '../../../shared/utils/dateUtils';
 
 export default function MessageSearchModal({ roomId, isOpen, onClose, onJumpToMessage }) {
   const [query, setQuery] = useState('');
@@ -57,11 +58,6 @@ export default function MessageSearchModal({ roomId, isOpen, onClose, onJumpToMe
     );
   }
 
-  function formatTime(dateStr) {
-    if (!dateStr) return '';
-    return new Date(dateStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  }
-
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card search-modal" role="dialog" aria-modal="true" aria-label="Search Messages" onClick={(e) => e.stopPropagation()}>
@@ -104,7 +100,7 @@ export default function MessageSearchModal({ roomId, isOpen, onClose, onJumpToMe
             >
               <div className="result-header">
                 <span className="result-sender">@{msg.sender?.username || 'User'}</span>
-                <span className="result-time">{formatTime(msg.createdAt)}</span>
+                <span className="result-time">{formatMessageTime(msg.createdAt)}</span>
               </div>
               <p className="result-text">{highlightQuery(msg.text, query.trim())}</p>
             </div>

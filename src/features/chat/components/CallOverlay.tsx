@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { Video, Phone, Clock } from 'lucide-react';
+import { formatClockDuration } from '../../../shared/utils/dateUtils';
 import type { RemotePeer } from '../hooks/useWebRTC';
 
 function PeerMediaTile({
@@ -141,12 +142,6 @@ export default function CallOverlay({
     }, 1000);
     return () => clearInterval(timer);
   }, [callState, externalDuration]);
-
-  function formatTime(totalSeconds: number) {
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = totalSeconds % 60;
-    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-  }
 
   function toggleFullscreen() {
     if (!containerRef.current) return;
@@ -290,7 +285,7 @@ export default function CallOverlay({
 
             <div className="audio-card-timer-row">
               <span className="audio-live-dot" />
-              <span className="audio-timer-text">{formatTime(callDuration)}</span>
+              <span className="audio-timer-text">{formatClockDuration(callDuration)}</span>
             </div>
 
             {callError && (
@@ -353,7 +348,7 @@ export default function CallOverlay({
               </div>
               <div className="call-timer-badge">
                 <span className="timer-icon" style={{ display: 'inline-flex', alignItems: 'center' }}><Clock size={13} /></span>
-                <span>{formatTime(callDuration)}</span>
+                <span>{formatClockDuration(callDuration)}</span>
               </div>
             </div>
 

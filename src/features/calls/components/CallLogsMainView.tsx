@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Video, Phone, PhoneMissed, Trash2, ArrowUpRight, ArrowDownLeft } from 'lucide-react';
-import { formatCardTime } from '../../../shared/utils/dateUtils';
+import { formatCardTime, formatClockDuration } from '../../../shared/utils/dateUtils';
 import StartCallModal from './StartCallModal';
 
 export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, onClearHistory, onBack, onDeleteLog }: any) {
@@ -23,13 +23,6 @@ export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, 
     if (filter === 'video') return log.type === 'video';
     return true;
   });
-
-  function formatDuration(sec) {
-    if (!sec || sec <= 0) return '00:00';
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-  }
 
   function formatFullDate(dateStr) {
     if (!dateStr) return '';
@@ -231,7 +224,7 @@ export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, 
                           </span>
                         </td>
                         <td className="duration-cell">
-                          {isMissed ? '-' : formatDuration(log.durationSeconds)}
+                          {isMissed ? '-' : formatClockDuration(log.durationSeconds)}
                         </td>
                         <td className="time-cell">{formatFullDate(log.createdAt)}</td>
                         <td style={{ textAlign: 'right' }}>
@@ -302,7 +295,7 @@ export default function CallLogsMainView({ logs = [], selectedLog, onStartCall, 
                   const avatar = log.partner?.profileImage;
                   const initial = (log.partner?.username || 'U')[0].toUpperCase();
                   const timeStr = formatCardTime(log.createdAt);
-                  const durationStr = formatDuration(log.durationSeconds);
+                  const durationStr = formatClockDuration(log.durationSeconds);
                   const isMissed = log.status === 'missed' || log.status === 'rejected';
 
                   return (

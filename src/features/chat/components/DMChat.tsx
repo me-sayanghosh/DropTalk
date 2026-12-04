@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { FileText, Image as ImageIcon } from 'lucide-react';
-import { formatDateSeparator } from '../../../shared/utils/dateUtils';
+import { formatDateSeparator, formatMessageTime } from '../../../shared/utils/dateUtils';
 import { getMediaUrl, getSocket } from '../../../shared/utils';
 import { api } from '../../../shared/utils/api';
 import MessageStatusTick from './MessageStatusTick';
@@ -136,16 +136,6 @@ export default function DMChat({ room, messages, userId, onAccept, onRemove, onS
       e.preventDefault();
       submit(e);
     }
-  }
-
-  function formatTime(dateStr) {
-    if (!dateStr) return '';
-    const d = new Date(dateStr);
-    let h = d.getHours();
-    const m = d.getMinutes();
-    const ampm = h >= 12 ? 'PM' : 'AM';
-    h = h % 12 || 12;
-    return h + ':' + String(m).padStart(2, '0') + ' ' + ampm;
   }
 
   if (!room) {
@@ -316,7 +306,7 @@ export default function DMChat({ room, messages, userId, onAccept, onRemove, onS
                     duration={m.voiceDuration || 0}
                     waveform={m.voiceWaveform || []}
                     isMe={mine}
-                    timestamp={formatTime(m.createdAt)}
+                    timestamp={formatMessageTime(m.createdAt)}
                     status={m.deliveryStatus || m.status || 'sent'}
                   />
                 ) : (
@@ -341,7 +331,7 @@ export default function DMChat({ room, messages, userId, onAccept, onRemove, onS
                 )}
               </div>
               <span className="dm-msg-time flex items-center gap-1">
-                {formatTime(m.createdAt)}
+                {formatMessageTime(m.createdAt)}
                 {mine && (
                   <MessageStatusTick status={m.deliveryStatus || m.status || 'sent'} />
                 )}

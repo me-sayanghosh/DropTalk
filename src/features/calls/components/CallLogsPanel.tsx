@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Video, Phone } from 'lucide-react';
-import { formatCardTime } from '../../../shared/utils/dateUtils';
+import { formatCardTime, formatDurationLabel } from '../../../shared/utils/dateUtils';
 import { CallLogSkeleton } from '../../../shared/components/ui/SkeletonLoaders';
 
 export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStartCall, onClearHistory, onDeleteLog }: any) {
@@ -47,14 +47,6 @@ export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStart
         </svg>
       </span>
     );
-  }
-
-  function formatDuration(sec) {
-    if (!sec || sec <= 0) return '';
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    if (m > 0) return `${m}m ${s}s`;
-    return `${s}s`;
   }
 
   return (
@@ -118,7 +110,7 @@ export default function CallLogsPanel({ logs = [], loading, onSelectLog, onStart
             const avatar = log.partner?.profileImage;
             const initial = (log.partner?.username || 'U')[0].toUpperCase();
             const timeStr = formatCardTime(log.createdAt);
-            const durationStr = formatDuration(log.durationSeconds);
+            const durationStr = formatDurationLabel(log.durationSeconds);
             const isMissed = log.status === 'missed' || log.status === 'rejected';
 
             return (

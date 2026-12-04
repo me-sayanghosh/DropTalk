@@ -10,7 +10,7 @@ import {
   Clock,
   AlertTriangle,
 } from 'lucide-react';
-import { formatDateSeparator } from '../../../shared/utils/dateUtils';
+import { formatDateSeparator, formatMessageTime } from '../../../shared/utils/dateUtils';
 import { getMediaUrl } from '../../../shared/utils';
 import { MessageSkeleton } from '../../../shared/components/ui/SkeletonLoaders';
 import { useAuth } from '../../../shared/context/AuthContext';
@@ -210,16 +210,6 @@ export default function MessageList({
       document.removeEventListener('keydown', handleTrayEsc);
     };
   }, [activeReactionTrayId]);
-
-  function formatTime(dateStr) {
-    if (!dateStr) return '';
-    const d = new Date(dateStr);
-    let h = d.getHours();
-    const m = d.getMinutes();
-    const ampm = h >= 12 ? 'PM' : 'AM';
-    h = h % 12 || 12;
-    return h + ':' + String(m).padStart(2, '0') + ' ' + ampm;
-  }
 
   function getMemberRole(userId) {
     if (!members) return null;
@@ -474,7 +464,7 @@ export default function MessageList({
             )}
 
             <div className="msg-footer">
-              <span className="msg-time">{formatTime(m.createdAt)}</span>
+              <span className="msg-time">{formatMessageTime(m.createdAt)}</span>
               {m.reported && <span className="msg-reported">{'\u26A0'} reported</span>}
               {mine && m.status === 'sending' && (
                 <span className="read-receipt sending" title="Sending..." style={{ opacity: 0.7, display: 'inline-flex', alignItems: 'center' }}>
