@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
+import type { Socket } from 'socket.io-client';
 import { useAuth } from '../../../shared/context/AuthContext';
 import {
   getSocket,
-  sendOffline,
   sendRoomMessage,
   isSocketConnected,
   setLastSeenMessage,
@@ -25,7 +25,16 @@ import {
   clearRoomKey,
 } from '../../../shared/utils/crypto';
 import { cacheManager } from '../../../shared/utils/cacheManager';
-import { Room, Message, RoomMember, PresenceEntry, TypingUser, RoomType } from '../../../types';
+import type {
+  Room,
+  Message,
+  RoomMember,
+  PresenceEntry,
+  TypingUser,
+  RoomType,
+  Attachment,
+  Reaction,
+} from '../../../types';
 
 export interface MentionAlert {
   roomId: string;
@@ -35,18 +44,73 @@ export interface MentionAlert {
   messageId?: string;
 }
 
+export interface OnlineUser {
+  id: string;
+  username: string;
+}
+
+export interface ReplyToSummary {
+  id?: string;
+  senderUsername?: string;
+  text?: string;
+}
+
+export interface ChatLocation {
+  latitude: number;
+  longitude: number;
+  name?: string;
+  address?: string;
+}
+
+export interface VoiceNoteMeta {
+  voiceDuration?: number;
+  voiceWaveform?: number[];
+}
+
+export interface ForwardTarget {
+  type: 'channel' | 'dm' | string;
+  id: string;
+}
+
+type PresenceMapRecord = PresenceEntry & { username?: string };
+
+function extractMessageSenderId(m: Message): string | null {
+  if (m.senderId) return m.senderId;
+  if (typeof m.sender === 'object' && m.sender !== null) {
+    return m.sender.id || m.sender._id || null;
+  }
+  return typeof m.sender === 'string' ? m.sender : null;
+}
+
+async function importStoredRsaPrivateKey(): Promise<CryptoKey | null> {
+  if (typeof window === 'undefined') return null;
+  const stored = localStorage.getItem(STORAGE_KEYS.RSA_KEYS);
+  if (!stored) return null;
+  const { privateKeyJwk } = JSON.parse(stored) as { privateKeyJwk?: JsonWebKey };
+  if (!privateKeyJwk) return null;
+  return window.crypto.subtle.importKey(
+    'jwk',
+    privateKeyJwk,
+    { name: 'RSA-OAEP', hash: 'SHA-256' },
+    false,
+    ['decrypt'],
+  );
+}
+
 export default function useChat() {
   const { user, logout } = useAuth();
   const [rooms, setRooms] = useState<Room[]>(() => cacheManager.getRoomsCache() || []);
-  const [roomsLoading, setRoomsLoading] = useState<boolean>(() => (cacheManager.getRoomsCache() || []).length === 0);
+  const [roomsLoading, setRoomsLoading] = useState<boolean>(
+    () => (cacheManager.getRoomsCache() || []).length === 0,
+  );
   const [currentRoom, setCurrentRoom] = useState<Room | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
-  const [online, setOnline] = useState<any[]>([]);
+  const [online, setOnline] = useState<OnlineUser[]>([]);
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [showMembers, setShowMembers] = useState(false);
   const [showPresence, setShowPresence] = useState(false);
   const [typingUsers, setTypingUsers] = useState<TypingUser[]>([]);
-  const [presenceMap, setPresenceMap] = useState<Record<string, PresenceEntry & { username?: string }>>({});
+  const [presenceMap, setPresenceMap] = useState<Record<string, PresenceMapRecord>>({});
   const [readReceipts, setReadReceipts] = useState<Record<string, string>>({});
   const [threadMessage, setThreadMessage] = useState<Message | null>(null);
   const [threadCounts, setThreadCounts] = useState<Record<string, number>>({});
@@ -56,18 +120,16 @@ export default function useChat() {
   const [currentInput, setCurrentInput] = useState('');
   const [memberRooms, setMemberRooms] = useState<Set<string>>(new Set());
   const [pendingRooms, setPendingRooms] = useState<Set<string>>(new Set());
-  const [replyTo, setReplyTo] = useState<any | null>(null);
-  const [replyToData, setReplyToData] = useState<Record<string, any>>({});
-  const [membersMap, setMembersMap] = useState<Record<string, any>>({});
-  const [toast, setToast] = useState<any>(null);
-  // unreadCounts: { [roomId]: number } — resets to 0 when room is opened
+  const [replyTo, setReplyTo] = useState<ReplyToSummary | null>(null);
+  const [replyToData, setReplyToData] = useState<Record<string, ReplyToSummary>>({});
+  const [membersMap, setMembersMap] = useState<Record<string, string>>({});
+  const [toast, setToast] = useState<string | null>(null);
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
-  // mentionAlerts: [{ roomId, roomName, fromUsername, text, messageId }]
   const [mentionAlerts, setMentionAlerts] = useState<MentionAlert[]>([]);
 
-  const socketRef = useRef<any>(null);
+  const socketRef = useRef<Socket | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
-  const typingTimeoutRef = useRef<any>(null);
+  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isTypingRef = useRef(false);
   const userRef = useRef(user);
   useEffect(() => {
@@ -101,7 +163,7 @@ export default function useChat() {
   }, [members]);
 
   useEffect(() => {
-    const map: Record<string, any> = {};
+    const map: Record<string, ReplyToSummary> = {};
     for (const m of messages) {
       if (m.replyTo && m.replyToData) {
         map[m.replyTo] = m.replyToData;
@@ -112,7 +174,7 @@ export default function useChat() {
 
   const fetchRooms = useCallback(() => {
     api
-      .get('/rooms')
+      .get<{ rooms?: Room[]; memberships?: string[]; pending?: string[] }>('/rooms')
       .then((r) => {
         const fetchedRooms = r.data.rooms || [];
         setRooms(fetchedRooms);
@@ -123,12 +185,14 @@ export default function useChat() {
           let targetRoom: Room | undefined;
           if (typeof window !== 'undefined') {
             const match = window.location.pathname.match(/\/channels\/([^/?#]+)/);
-            if (match && match[1]) {
-              targetRoom = fetchedRooms.find((room: Room) => room.id === match[1] || (room as any)._id === match[1]);
+            if (match?.[1]) {
+              targetRoom = fetchedRooms.find((room) => room.id === match[1] || room._id === match[1]);
             }
           }
           if (!targetRoom) {
-            targetRoom = fetchedRooms.find((room: Room) => (r.data.memberships || []).includes(room.id)) || fetchedRooms[0];
+            targetRoom =
+              fetchedRooms.find((room) => (r.data.memberships || []).includes(room.id)) ||
+              fetchedRooms[0];
           }
           if (targetRoom) {
             selectRoom(targetRoom);
@@ -161,53 +225,41 @@ export default function useChat() {
     if (!socket) return;
 
     const publicKeyJwk = await getPublicKeyJwk();
-    socket.emit('room:key-request', { roomId, publicKeyJwk }, async (resp: any) => {
-      if (!resp?.ok) return;
-      if (resp.hasKey) {
-        try {
-          const stored = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEYS.RSA_KEYS) : null;
-          if (!stored) return;
-          const { privateKeyJwk } = JSON.parse(stored);
-          const privKey = await window.crypto.subtle.importKey(
-            'jwk',
-            privateKeyJwk,
-            { name: 'RSA-OAEP', hash: 'SHA-256' },
-            false,
-            ['decrypt']
-          );
-          for (const enc of resp.encryptedKeys) {
-            try {
-              const aesKey = await decryptRoomKey(privKey, enc.key);
-              storeRoomKey(roomId, aesKey);
-              setKeyStatus('ready');
-              return;
-            } catch {
-              /* try next key */
+    socket.emit(
+      'room:key-request',
+      { roomId, publicKeyJwk },
+      async (resp: { ok?: boolean; hasKey?: boolean; encryptedKeys?: Array<{ key: string }> }) => {
+        if (!resp?.ok) return;
+        if (resp.hasKey && resp.encryptedKeys) {
+          try {
+            const privKey = await importStoredRsaPrivateKey();
+            if (!privKey) return;
+            for (const enc of resp.encryptedKeys) {
+              try {
+                const aesKey = await decryptRoomKey(privKey, enc.key);
+                storeRoomKey(roomId, aesKey);
+                setKeyStatus('ready');
+                return;
+              } catch {
+                // Try the next encrypted key envelope if the key pair rotated
+              }
             }
+            setKeyStatus('error');
+          } catch (err) {
+            console.error('key decrypt failed:', err);
+            setKeyStatus('error');
           }
-          setKeyStatus('error');
-        } catch (err) {
-          console.error('key decrypt failed:', err);
-          setKeyStatus('error');
+        } else {
+          setKeyStatus('waiting');
         }
-      } else {
-        setKeyStatus('waiting');
-      }
-    });
+      },
+    );
   }
 
-  async function handleKeyReceive({ roomId, encryptedKey }: any) {
+  async function handleKeyReceive({ roomId, encryptedKey }: { roomId: string; encryptedKey: string }) {
     try {
-      const stored = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEYS.RSA_KEYS) : null;
-      if (!stored) return;
-      const { privateKeyJwk } = JSON.parse(stored);
-      const privateKey = await window.crypto.subtle.importKey(
-        'jwk',
-        privateKeyJwk,
-        { name: 'RSA-OAEP', hash: 'SHA-256' },
-        false,
-        ['decrypt']
-      );
+      const privateKey = await importStoredRsaPrivateKey();
+      if (!privateKey) return;
       const aesKey = await decryptRoomKey(privateKey, encryptedKey);
       storeRoomKey(roomId, aesKey);
       setKeyStatus('ready');
@@ -267,7 +319,7 @@ export default function useChat() {
     });
 
     socket.on('message:new', ({ roomId, message }: { roomId: string; message: Message }) => {
-      const senderId = (message as any).senderId || (typeof message.sender === 'object' ? message.sender.id : message.sender);
+      const senderId = extractMessageSenderId(message);
       const isMine = senderId === userRef.current?.id;
 
       if (!isMine) {
@@ -340,43 +392,35 @@ export default function useChat() {
       }
     });
 
-    socket.on('room:online', ({ roomId, online: onlineUsers, members: roomMembers }: any) => {
+    const applyPinnedState = ({ roomId, pinnedMessages }: { roomId: string; pinnedMessages: string[] }) => {
+      setRooms((prev) => prev.map((r) => (r.id === roomId ? { ...r, pinnedMessages } : r)));
+      if (roomId === currentRoomRef.current) {
+        setCurrentRoom((prev) => (prev && prev.id === roomId ? { ...prev, pinnedMessages } : prev));
+      }
+    };
+
+    socket.on('room:online', ({ roomId, online: onlineUsers, members: roomMembers }: { roomId: string; online: OnlineUser[]; members?: RoomMember[] }) => {
       if (roomId === currentRoomRef.current) {
         setOnline(onlineUsers);
         if (roomMembers) setMembers(roomMembers);
       }
     });
 
-    socket.on('message:edited', ({ roomId, messageId, text, edited, editedAt }: any) => {
+    socket.on('message:edited', ({ roomId, messageId, text, edited, editedAt }: { roomId: string; messageId: string; text: string; edited: boolean; editedAt: string }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) =>
-          prev.map((m) => (m.id === messageId ? { ...m, text, edited, editedAt } : m))
+          prev.map((m) => (m.id === messageId ? { ...m, text, edited, editedAt } : m)),
         );
       }
     });
 
-    socket.on('message:pinned', ({ roomId, pinnedMessages }: any) => {
-      setRooms((prev) =>
-        prev.map((r) => (r.id === roomId ? { ...r, pinnedMessages } : r))
-      );
-      if (roomId === currentRoomRef.current) {
-        setCurrentRoom((prev) => (prev && prev.id === roomId ? { ...prev, pinnedMessages } : prev));
-      }
-    });
+    socket.on('message:pinned', applyPinnedState);
+    socket.on('message:unpinned', applyPinnedState);
 
-    socket.on('message:unpinned', ({ roomId, pinnedMessages }: any) => {
-      setRooms((prev) =>
-        prev.map((r) => (r.id === roomId ? { ...r, pinnedMessages } : r))
-      );
-      if (roomId === currentRoomRef.current) {
-        setCurrentRoom((prev) => (prev && prev.id === roomId ? { ...prev, pinnedMessages } : prev));
-      }
-    });
-
-    socket.on('message:deleted', ({ roomId, messageId }: any) => {
+    socket.on('message:deleted', ({ roomId, messageId }: { roomId: string; messageId: string }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) =>
-          prev.map((m) => (m.id === messageId ? { ...m, deleted: true, text: '' } : m))
+          prev.map((m) => (m.id === messageId ? { ...m, deleted: true, text: '' } : m)),
         );
         setDecryptedMessages((prev) => {
           const n = { ...prev };
@@ -386,27 +430,27 @@ export default function useChat() {
       }
     });
 
-    socket.on('message:deleted-for-me', ({ roomId, messageId }: any) => {
+    socket.on('message:deleted-for-me', ({ roomId, messageId }: { roomId: string; messageId: string }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) => prev.filter((m) => m.id !== messageId));
       }
     });
 
-    socket.on('message:reaction', ({ roomId, messageId, reactions }: any) => {
+    socket.on('message:reaction', ({ roomId, messageId, reactions }: { roomId: string; messageId: string; reactions: Reaction[] }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) =>
-          prev.map((m) => (m.id === messageId ? { ...m, reactions } : m))
+          prev.map((m) => (m.id === messageId ? { ...m, reactions } : m)),
         );
       }
     });
 
-    socket.on('room:user-kicked', ({ roomId, userId }: any) => {
+    socket.on('room:user-kicked', ({ roomId, userId }: { roomId: string; userId: string }) => {
       if (roomId === currentRoomRef.current) {
         setMembers((prev) => prev.filter((m) => m.user !== userId));
       }
     });
 
-    socket.on('room:kicked', ({ roomId }: any) => {
+    socket.on('room:kicked', ({ roomId }: { roomId: string }) => {
       if (roomId === currentRoomRef.current) {
         setCurrentRoom(null);
         setMessages([]);
@@ -423,56 +467,51 @@ export default function useChat() {
       }
     });
 
-    socket.on('user:typing', ({ roomId, user: typingUser }: any) => {
+    socket.on('user:typing', ({ roomId, user: typingUser }: { roomId: string; user: { id: string; username: string } }) => {
       if (roomId === currentRoomRef.current && typingUser.id !== userRef.current?.id) {
         setTypingUsers((prev) => {
-          if (prev.find((u) => u.userId === typingUser.id || (u as any).id === typingUser.id)) return prev;
+          if (prev.find((u) => u.userId === typingUser.id)) return prev;
           return [...prev, { userId: typingUser.id, username: typingUser.username }];
         });
       }
     });
 
-    socket.on('user:stopped-typing', ({ roomId, userId }: any) => {
+    socket.on('user:stopped-typing', ({ roomId, userId }: { roomId: string; userId: string }) => {
       if (roomId === currentRoomRef.current) {
-        setTypingUsers((prev) => prev.filter((u) => u.userId !== userId && (u as any).id !== userId));
+        setTypingUsers((prev) => prev.filter((u) => u.userId !== userId));
       }
     });
 
-    socket.on('message:delivered', ({ roomId, messageId }: any) => {
+    socket.on('message:delivered', ({ roomId, messageId }: { roomId: string; messageId: string }) => {
       if (roomId === currentRoomRef.current) {
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === messageId || (m as any)._id === messageId
+            m.id === messageId || m._id === messageId
               ? { ...m, deliveryStatus: 'delivered', status: 'delivered' }
-              : m
-          )
+              : m,
+          ),
         );
       }
     });
 
-    socket.on('message:read', ({ roomId, userId, lastReadMessageId }: any) => {
+    socket.on('message:read', ({ roomId, userId, lastReadMessageId }: { roomId: string; userId: string; lastReadMessageId: string }) => {
       if (roomId === currentRoomRef.current) {
         setReadReceipts((prev) => ({ ...prev, [userId]: lastReadMessageId }));
         if (userId === userRef.current?.id) {
           setLastSeenMessage(roomId, lastReadMessageId);
         } else {
-          // Peer read our outgoing messages up to lastReadMessageId
           setMessages((prev) =>
-            prev.map((m) => {
-              const isMine =
-                (m as any).senderId === userRef.current?.id ||
-                (typeof m.sender === 'object' ? m.sender?.id : m.sender) === userRef.current?.id;
-              if (isMine) {
-                return { ...m, deliveryStatus: 'read', status: 'read' };
-              }
-              return m;
-            })
+            prev.map((m) =>
+              extractMessageSenderId(m) === userRef.current?.id
+                ? { ...m, deliveryStatus: 'read', status: 'read' }
+                : m,
+            ),
           );
         }
       }
     });
 
-    socket.on('presence:update', ({ userId, status, currentRoom: room, customStatus }: any) => {
+    socket.on('presence:update', ({ userId, status, currentRoom: room, customStatus }: { userId: string; status: PresenceEntry['status']; currentRoom?: string; customStatus?: PresenceEntry['customStatus'] }) => {
       setPresenceMap((prev) => ({
         ...prev,
         [userId]: {
@@ -485,7 +524,7 @@ export default function useChat() {
       }));
     });
 
-    socket.on('room:key-share-request', async ({ roomId, requesterId, requesterPublicKeyJwk }: any) => {
+    socket.on('room:key-share-request', async ({ roomId, requesterId, requesterPublicKeyJwk }: { roomId: string; requesterId: string; requesterPublicKeyJwk?: JsonWebKey }) => {
       const aesKey = getRoomKey(roomId);
       if (!aesKey || !requesterPublicKeyJwk) return;
       try {
@@ -500,7 +539,7 @@ export default function useChat() {
       }
     });
 
-    socket.on('room:request-granted', ({ roomId, userId }: any) => {
+    socket.on('room:request-granted', ({ roomId, userId }: { roomId: string; userId: string }) => {
       if (userId === userRef.current?.id) {
         setMemberRooms((prev) => new Set([...prev, roomId]));
         setPendingRooms((prev) => {
@@ -512,7 +551,7 @@ export default function useChat() {
       }
     });
 
-    socket.on('room:request-denied', ({ roomId, userId }: any) => {
+    socket.on('room:request-denied', ({ roomId, userId }: { roomId: string; userId: string }) => {
       if (userId === userRef.current?.id) {
         setPendingRooms((prev) => {
           const next = new Set(prev);
@@ -522,7 +561,7 @@ export default function useChat() {
       }
     });
 
-    socket.on('room:auto-join', ({ roomId }: any) => {
+    socket.on('room:auto-join', ({ roomId }: { roomId: string }) => {
       const room = rooms.find((r) => r.id === roomId);
       if (room) selectRoom(room);
     });
@@ -562,16 +601,18 @@ export default function useChat() {
       if (roomsToBackfill.length === 0) return;
 
       try {
-        const res = await api.post('/rooms/backfill', { rooms: roomsToBackfill });
+        const res = await api.post<{ backfill?: Record<string, Message[]> }>('/rooms/backfill', {
+          rooms: roomsToBackfill,
+        });
         const backfill = res.data.backfill || {};
 
-        for (const [roomId, newMsgs] of Object.entries<any>(backfill)) {
+        for (const [roomId, newMsgs] of Object.entries(backfill)) {
           if (!newMsgs || newMsgs.length === 0) continue;
 
           if (roomId === currentRoomRef.current) {
             setMessages((prev) => {
               const existingIds = new Set(prev.map((m) => m.id));
-              const unique = newMsgs.filter((m: Message) => !existingIds.has(m.id));
+              const unique = newMsgs.filter((m) => !existingIds.has(m.id));
               return [...prev, ...unique];
             });
 
@@ -592,10 +633,10 @@ export default function useChat() {
 
     const socket = getSocket();
     if (socket) {
-      socket.emit('presence:request-map', (map: any) => {
+      socket.emit('presence:request-map', (map: Record<string, PresenceMapRecord>) => {
         if (map) {
-          const enriched: any = {};
-          for (const [userId, pres] of Object.entries<any>(map)) {
+          const enriched: Record<string, PresenceMapRecord> = {};
+          for (const [userId, pres] of Object.entries(map)) {
             enriched[userId] = { ...pres, username: pres.username || userId.slice(0, 8) };
           }
           setPresenceMap(enriched);
@@ -667,9 +708,9 @@ export default function useChat() {
       }
 
       if (socket) {
-        socket.emit('room:join', { roomId: room.id }, (resp: any) => {
+        socket.emit('room:join', { roomId: room.id }, (resp: { ok?: boolean; online?: OnlineUser[]; members?: RoomMember[] }) => {
           if (resp?.ok) {
-            setOnline(resp.online);
+            if (resp.online) setOnline(resp.online);
             if (resp.members) setMembers(resp.members);
           }
         });
@@ -711,7 +752,7 @@ export default function useChat() {
   function handleRequestJoin(room: Room) {
     const socket = getSocket();
     if (!socket) return;
-    socket.emit('room:request-join', { roomId: room.id }, (resp: any) => {
+    socket.emit('room:request-join', { roomId: room.id }, (resp: { ok?: boolean }) => {
       if (resp?.ok) {
         setPendingRooms((prev) => new Set([...prev, room.id]));
       }
@@ -719,9 +760,9 @@ export default function useChat() {
   }
 
   async function createRoom(name: string, type: RoomType, inactivityMinutes?: number) {
-    const body: any = { name, type };
+    const body: { name: string; type: RoomType; inactivityMinutes?: number } = { name, type };
     if (type === 'ephemeral' && inactivityMinutes) body.inactivityMinutes = inactivityMinutes;
-    const res = await api.post('/rooms', body);
+    const res = await api.post<{ room: Room }>('/rooms', body);
     const data = res.data;
     setRooms((prev) => (prev.find((r) => r.id === data.room.id) ? prev : [...prev, data.room]));
 
@@ -748,10 +789,10 @@ export default function useChat() {
 
   async function send(
     text?: string,
-    attachments: any[] = [],
-    location?: any,
+    attachments: Attachment[] = [],
+    location?: ChatLocation | null,
     isVoiceNote?: boolean,
-    voiceMeta?: any
+    voiceMeta?: VoiceNoteMeta,
   ) {
     if (!currentRoom) return;
     let textToSend = text || '';
@@ -769,7 +810,7 @@ export default function useChat() {
     }
 
     const clientMsgId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
-    const payload: any = {
+    const payload: Record<string, unknown> = {
       roomId: currentRoom.id,
       text: textToSend,
       attachments: attachments || [],
@@ -778,16 +819,13 @@ export default function useChat() {
       isVoiceNote: !!isVoiceNote,
       voiceDuration: voiceMeta?.voiceDuration || 0,
       voiceWaveform: voiceMeta?.voiceWaveform || [],
+      ...(replyTo?.id ? { replyTo: replyTo.id } : {}),
     };
-    if (replyTo) {
-      payload.replyTo = replyTo.id;
-    }
     const socket = getSocket();
     if (socket && socket.connected) {
       socket.emit('room:join', { roomId: currentRoom.id });
     }
 
-    // 1. Optimistic message rendering
     const tempId = `temp-${clientMsgId}`;
     const optimisticMsg: Message = {
       id: tempId,
@@ -798,7 +836,7 @@ export default function useChat() {
         id: userRef.current?.id || '',
         username: userRef.current?.username || 'You',
         profileImage: userRef.current?.profileImage,
-      } as any,
+      },
       senderId: userRef.current?.id,
       senderUsername: userRef.current?.username || 'You',
       attachments: attachments || [],
@@ -1010,10 +1048,9 @@ export default function useChat() {
   function editLastSentMessage() {
     const myId = userRef.current?.id;
     if (!myId) return null;
-    const myMsgs = messagesRef.current.filter((m) => {
-      const senderId = (m.sender as any)?.id || (m.sender as any)?._id || (m as any).senderId || (typeof m.sender === 'string' ? m.sender : null);
-      return senderId === myId && !m.deleted;
-    });
+    const myMsgs = messagesRef.current.filter(
+      (m) => extractMessageSenderId(m) === myId && !m.deleted,
+    );
     const last = myMsgs[myMsgs.length - 1];
     if (last) {
       setEditingMessage(last);
@@ -1060,17 +1097,18 @@ export default function useChat() {
     }
   }
 
-  async function forwardMessage(target: any, message: Message) {
+  async function forwardMessage(target: ForwardTarget, message: Message) {
     const socket = getSocket();
     if (!socket || !target || !message) return;
 
     const username = typeof message.sender === 'object' ? message.sender.username : message.senderUsername;
+    const senderId = extractMessageSenderId(message) || '';
     const forwardedFrom = {
-      senderUsername: username || membersMap?.[(message as any).senderId] || 'User',
+      senderUsername: username || membersMap?.[senderId] || 'User',
       roomName: currentRoom?.name || 'chat',
     };
 
-    const nextForwardCount = ((message as any).forwardedCount || 0) + 1;
+    const nextForwardCount = (message.forwardedCount || 0) + 1;
 
     if (target.type === 'channel') {
       socket.emit('message:send', {

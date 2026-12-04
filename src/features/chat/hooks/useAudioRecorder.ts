@@ -20,7 +20,7 @@ export function useAudioRecorder(): AudioRecorderState {
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
-  const timerIntervalRef = useRef<any>(null);
+  const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const animFrameRef = useRef<number | null>(null);
@@ -90,7 +90,9 @@ export function useAudioRecorder(): AudioRecorderState {
 
       // Set up AudioContext for live frequency visualizer
       try {
-        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (AudioCtx) {
           const audioCtx = new AudioCtx();
           audioContextRef.current = audioCtx;
@@ -134,8 +136,8 @@ export function useAudioRecorder(): AudioRecorderState {
       }, 1000);
 
       return true;
-    } catch (err: any) {
-      console.error('[audio recorder] start failed:', err.message);
+    } catch (err) {
+      console.error('[audio recorder] start failed:', err instanceof Error ? err.message : err);
       cleanupAudioNodes();
       setIsRecording(false);
       return false;

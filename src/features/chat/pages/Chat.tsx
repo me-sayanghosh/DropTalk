@@ -331,9 +331,7 @@ export default function Chat() {
     }
 
     if (!targetName && toUserId && membersMap?.[toUserId]) {
-      const m = membersMap[toUserId];
-      targetName = typeof m === 'object' ? (m.name || m.username) : m;
-      targetProfileImage = typeof m === 'object' ? (m.profileImage || m.avatar) : undefined;
+      targetName = membersMap[toUserId];
     }
     if (!targetName && toUserId && conversations) {
       const c = conversations.find((con: any) => con.partner?.id === toUserId || con.partner?.userId === toUserId);
