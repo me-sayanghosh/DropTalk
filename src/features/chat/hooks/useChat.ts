@@ -32,6 +32,7 @@ import {
 import { toWireAttachment } from '../../../shared/utils/attachmentCrypto';
 import { loadMemberIdentities, publishIdentityKey } from '../../../shared/utils/safetyNumber';
 import { startDM } from '../../../shared/utils/dmCrypto';
+import { sealReaction, useOpenedReactions } from '../../../shared/utils/sealedReactions';
 import { applyExtras, hasExtras, openExtras, sealExtras, type MessageExtras } from '../../../shared/utils/sealedExtras';
 import { extractMentionIds } from '../../../shared/utils/mentionIds';
 import { cacheManager } from '../../../shared/utils/cacheManager';
@@ -151,6 +152,7 @@ export default function useChat() {
   const [threadCounts, setThreadCounts] = useState<Record<string, number>>({});
   const [decryptedMessages, setDecryptedMessages] = useState<Record<string, string>>({});
   const [decryptedExtras, setDecryptedExtras] = useState<Record<string, MessageExtras>>({});
+  const openedReactions = useOpenedReactions(currentRoom?.type === 'private' ? currentRoom.id : null, messages);
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
   const [currentInput, setCurrentInput] = useState('');
@@ -1302,8 +1304,23 @@ export default function useChat() {
     socket.emit('message:read', { roomId: currentRoom.id, lastReadMessageId: messageId });
   }
 
-  function handleReact(messageId: string, emoji: string) {
+  async function handleReact(messageId: string, plainEmoji: string) {
     if (!currentRoom) return;
+    let emoji = plainEmoji;
+    if (currentRoom.type === 'private') {
+      // Sealed in encrypted rooms. Clicking an existing reaction reuses its stored form,
+      // which keeps toggling it off working even after the room key has changed.
+      try {
+        emoji =
+          openedReactions.storedFor(
+            messages.find((m) => m.id === messageId),
+            plainEmoji,
+          ) || (await sealReaction(currentRoom.id, plainEmoji));
+      } catch (err) {
+        console.error('seal reaction failed:', err);
+        return;
+      }
+    }
     const socket = socketRef.current;
     if (socket && socket.connected) {
       socket.emit('message:react', { roomId: currentRoom.id, messageId, emoji });
@@ -1487,7 +1504,8 @@ export default function useChat() {
     api.get(`/rooms/${currentRoom.id}/members`).then((r) => setMembers(r.data.members || []));
   }
 
-  const displayMessages = messages.map((m) => {
+  const displayMessages = messages.map((original) => {
+    const m = openedReactions.apply(original);
     const withExtras = decryptedExtras[m.id] ? applyExtras(m, decryptedExtras[m.id]) : m;
     if (decryptedMessages[m.id]) {
       return { ...withExtras, text: decryptedMessages[m.id] };
