@@ -1,3 +1,4 @@
+import { mediaPermissionError } from '../rooms/permissions';
 import { Router, type Request, type Response } from 'express';
 import mongoose from 'mongoose';
 import { Message } from './message.model';
@@ -118,6 +119,8 @@ async function handlePostThreadReply(req: Request, res: Response) {
     if (room.onlyAdminsCanMessage && !isAdmin) {
       return res.status(403).json({ error: 'Only admins can send messages in this group' });
     }
+    const mediaError = member ? mediaPermissionError(room, member.role, { attachments: safeAttachments }) : null;
+    if (mediaError) return res.status(403).json({ error: mediaError });
 
     if (room.slowMode > 0 && !isAdmin) {
       const remainingSec = consumeSlowMode(roomId, req.user.id, room.slowMode);

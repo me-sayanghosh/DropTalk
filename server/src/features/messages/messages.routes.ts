@@ -1,3 +1,4 @@
+import { mediaPermissionError, memberCan } from '../rooms/permissions';
 import { Router, type Request, type Response } from 'express';
 import mongoose from 'mongoose';
 import { Message } from './message.model';
@@ -245,6 +246,8 @@ router.post('/:roomId/messages', async (req, res) => {
     if (room.onlyAdminsCanMessage && member && !isAdmin) {
       return res.status(403).json({ error: 'Only admins can send messages in this group' });
     }
+    const mediaError = member ? mediaPermissionError(room, member.role, { attachments, location, isVoiceNote }) : null;
+    if (mediaError) return res.status(403).json({ error: mediaError });
 
     if (room.slowMode > 0 && member && !isAdmin) {
       const remainingSec = consumeSlowMode(roomId, req.user.id, room.slowMode);
@@ -665,6 +668,9 @@ router.post('/:roomId/messages/:messageId/pin', async (req, res) => {
 
     const room = await verifyRoomAccess(roomId, req.user.id, res, true);
     if (!room) return;
+    if (!memberCan(room, room.members.find((m) => m.user.toString() === req.user.id)?.role, 'pinMessages')) {
+      return res.status(403).json({ error: 'only admins can pin messages in this group' });
+    }
 
     const message = await Message.findOne({ _id: messageId, room: roomId });
     if (!message) return res.status(404).json({ error: 'message not found' });
@@ -693,6 +699,9 @@ async function handleUnpinMessage(req: Request, res: Response) {
 
     const room = await verifyRoomAccess(roomId, req.user.id, res, true);
     if (!room) return;
+    if (!memberCan(room, room.members.find((m) => m.user.toString() === req.user.id)?.role, 'pinMessages')) {
+      return res.status(403).json({ error: 'only admins can unpin messages in this group' });
+    }
 
     if (room.pinnedMessages) {
       room.pinnedMessages = room.pinnedMessages.filter((p) => p.toString() !== messageId);

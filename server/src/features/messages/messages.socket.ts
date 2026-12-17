@@ -1,3 +1,4 @@
+import { mediaPermissionError } from '../rooms/permissions';
 import type { Server, Socket } from 'socket.io';
 import mongoose from 'mongoose';
 import { Message } from './message.model';
@@ -103,6 +104,8 @@ export function registerMessageHandlers(
         if (room.onlyAdminsCanMessage && member && !isAdmin) {
           throw new Error('Only admins can send messages in this group');
         }
+        const mediaError = member ? mediaPermissionError(room, member.role, { attachments, location, isVoiceNote }) : null;
+        if (mediaError) throw new Error(mediaError);
 
         if (room.slowMode > 0 && (!member || !isAdmin)) {
           const remainingSec = consumeSlowMode(targetRoomId, socket.user.id, room.slowMode);

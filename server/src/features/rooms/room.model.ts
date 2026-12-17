@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { resolvePermissions } from './permissions';
 
 const roomSchema = new mongoose.Schema(
   {
@@ -49,6 +50,13 @@ const roomSchema = new mongoose.Schema(
     groupIcon: { type: String, default: '' },
     groupDescription: { type: String, default: '', maxlength: 500 },
     onlyAdminsCanMessage: { type: Boolean, default: false },
+    // What non-admin members may do; unset values fall back to resolvePermissions' defaults.
+    permissions: {
+      pinMessages: { type: String, enum: ['everyone', 'admins'] },
+      sendMedia: { type: String, enum: ['everyone', 'admins'] },
+      editInfo: { type: String, enum: ['everyone', 'admins'] },
+      shareInvite: { type: String, enum: ['everyone', 'admins'] },
+    },
     inviteCode: { type: String },
     inviteExpiresAt: { type: Date, default: null },
     inviteMaxUses: { type: Number, default: null },
@@ -105,6 +113,7 @@ roomSchema.methods.toSummary = function () {
     groupIcon: this.groupIcon || '',
     groupDescription: this.groupDescription || '',
     onlyAdminsCanMessage: !!this.onlyAdminsCanMessage,
+    permissions: resolvePermissions(this),
     keyEpoch: this.keyEpoch || 1,
   };
 };

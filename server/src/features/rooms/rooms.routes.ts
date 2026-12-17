@@ -1,3 +1,9 @@
+import {
+  NEW_ROOM_PERMISSIONS,
+  isAdminRole,
+  memberCan,
+  parsePermissionUpdate,
+} from './permissions';
 import { Router, type Response } from 'express';
 import mongoose from 'mongoose';
 import { Room } from './room.model';
@@ -63,9 +69,6 @@ function findMember(room: { members: Array<{ user: { toString(): string }; role:
   return room.members.find((m) => m.user.toString() === userId);
 }
 
-function isAdminRole(role?: string) {
-  return role === 'owner' || role === 'moderator';
-}
 
 function handleError(res: Response, err: unknown) {
   return res.status(500).json({ error: getErrorMessage(err) });
@@ -139,7 +142,7 @@ router.get('/', async (req, res) => {
 
         return {
           ...summary,
-          ...(isAdminRole(findMember(r, req.user.id)?.role) ? { inviteCode: r.inviteCode || null } : {}),
+          ...(memberCan(r, findMember(r, req.user.id)?.role, 'shareInvite') && findMember(r, req.user.id) ? { inviteCode: r.inviteCode || null } : {}),
           membersCount: r.members.length,
           ...(isMember
             ? {
@@ -199,6 +202,7 @@ router.post('/', async (req, res) => {
       createdBy: req.user.id,
       type: roomType,
       members: [{ user: req.user.id, role: 'owner', joinedAt: new Date(), muted: false }],
+      permissions: NEW_ROOM_PERMISSIONS,
       ...(expiresAt ? { expiresAt } : {}),
     });
     res.status(201).json({ room: room.toSummary() });
@@ -218,7 +222,8 @@ router.get('/:roomId', async (req, res) => {
       });
     }
     const client: Record<string, unknown> & ReturnType<typeof room.toClient> = room.toClient();
-    if (isAdminRole(findMember(room, req.user.id)?.role)) {
+    const viewer = findMember(room, req.user.id);
+    if (viewer && memberCan(room, viewer.role, 'shareInvite')) {
       client.inviteCode = room.inviteCode || null;
     }
     if (!isMember) {
@@ -399,8 +404,13 @@ router.put('/:roomId/settings', async (req, res) => {
     if (!room) return res.status(404).json({ error: 'room not found' });
 
     const member = findMember(room, req.user.id);
-    if (!isAdminRole(member?.role)) {
+    const isAdmin = isAdminRole(member?.role);
+    if (!isAdmin && !(member && memberCan(room, member.role, 'editInfo'))) {
       return res.status(403).json({ error: 'only owners and moderators can update channel settings' });
+    }
+    // Slow mode stays with admins even when members may edit the group's details.
+    if (!isAdmin && slowMode !== undefined) {
+      return res.status(403).json({ error: 'only owners and moderators can change slow mode' });
     }
 
     if (name && name.trim()) {
@@ -567,6 +577,7 @@ router.post('/create-group', async (req, res) => {
       isDM: false,
       groupIcon: groupIcon || '',
       groupDescription: groupDescription || '',
+      permissions: NEW_ROOM_PERMISSIONS,
       members: uniqueMembers.map((uid) => ({
         user: uid,
         role: uid === req.user.id ? 'owner' : 'member',
@@ -589,7 +600,7 @@ router.put('/:roomId/group-info', async (req, res) => {
     if (room.isDM) return res.status(400).json({ error: 'cannot edit group info on a direct message' });
 
     const member = findMember(room, req.user.id);
-    if (!isAdminRole(member?.role)) {
+    if (!member || !memberCan(room, member.role, 'editInfo')) {
       return res.status(403).json({ error: 'only group admins can update group info' });
     }
 
@@ -623,21 +634,31 @@ router.put('/:roomId/group-info', async (req, res) => {
 
 router.put('/:roomId/permissions', async (req, res) => {
   try {
-    const { onlyAdminsCanMessage } = req.body || {};
+    const { onlyAdminsCanMessage, permissions } = req.body || {};
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
+    if (room.isDM) return res.status(400).json({ error: 'direct messages have no group permissions' });
 
     const member = findMember(room, req.user.id);
     if (!isAdminRole(member?.role)) {
       return res.status(403).json({ error: 'only admins can change group permissions' });
     }
 
-    room.onlyAdminsCanMessage = !!onlyAdminsCanMessage;
+    const parsed = parsePermissionUpdate(permissions);
+    if ('error' in parsed) return res.status(400).json({ error: parsed.error });
+
+    if (onlyAdminsCanMessage !== undefined) room.onlyAdminsCanMessage = !!onlyAdminsCanMessage;
+    // Writing one level at a time keeps unrelated settings (including legacy unset ones) as they were.
+    for (const [key, level] of Object.entries(parsed.value)) {
+      room.set(`permissions.${key}`, level);
+    }
     await room.save();
 
+    const summary = room.toSummary();
     getIO()?.to(req.params.roomId).emit('room:permissions-updated', {
       roomId: room._id.toString(),
       onlyAdminsCanMessage: room.onlyAdminsCanMessage,
+      permissions: summary.permissions,
     });
 
     res.json({ room: room.toClient() });
@@ -670,8 +691,12 @@ function requireInviteAdmin(
 router.get('/:roomId/invite-code', async (req, res) => {
   try {
     const room = await Room.findById(req.params.roomId);
-    if (!requireInviteAdmin(room, req.user.id, res) || !room) return;
-    res.json({ ...describeInvite(room), status: inviteStatus(room) });
+    // Members may see (and so share) the link when the admins allow it; only admins change it.
+    const viewer = room ? findMember(room, req.user.id) : undefined;
+    const mayView = room && !room.isDM && viewer && memberCan(room, viewer.role, 'shareInvite');
+    if (!mayView && !requireInviteAdmin(room, req.user.id, res)) return;
+    if (!room) return;
+    res.json({ ...describeInvite(room), status: inviteStatus(room), canManage: isAdminRole(viewer?.role) });
   } catch (err) {
     handleError(res, err);
   }
