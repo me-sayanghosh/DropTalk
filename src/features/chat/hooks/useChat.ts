@@ -445,10 +445,8 @@ export default function useChat() {
     // @mention notifications
     const onMessageMention = (alert: MentionAlert) => {
       setMentionAlerts((prev) => [alert, ...prev].slice(0, 50));
-      // Also bump unread count for the mentioned room if not active
-      if (alert.roomId !== currentRoomRef.current) {
-        setUnreadCounts((prev) => ({ ...prev, [alert.roomId]: (prev[alert.roomId] || 0) + 1 }));
-      }
+      // The unread counter is already bumped by the accompanying `message:new`
+      // event; incrementing here as well double counted every mention.
     };
 
     const applyPinnedState = ({ roomId, pinnedMessages }: { roomId: string; pinnedMessages: string[] }) => {
