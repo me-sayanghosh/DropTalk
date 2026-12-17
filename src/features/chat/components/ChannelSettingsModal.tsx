@@ -1,3 +1,4 @@
+import { sealRoomText, useRoomText } from '../../../shared/utils/sealedRoomText';
 import { useState, useEffect, type FormEvent } from 'react';
 import { api } from '../../../shared/utils/api';
 import type { Room } from '../../../types';
@@ -10,7 +11,9 @@ interface ChannelSettingsModalProps {
 
 export default function ChannelSettingsModal({ room, onClose, onUpdated }: ChannelSettingsModalProps) {
   const [name, setName] = useState(room?.name || '');
-  const [topic, setTopic] = useState(room?.topic || '');
+  const [topic, setTopic] = useState('');
+  // The saved topic of an encrypted group is sealed; edit its readable form.
+  const { text: openedTopic } = useRoomText(room?.id, room?.topic);
   const [category, setCategory] = useState(room?.category || 'General');
   const [slowMode, setSlowMode] = useState<number | string>(room?.slowMode || 0);
   const [saving, setSaving] = useState(false);
@@ -19,11 +22,14 @@ export default function ChannelSettingsModal({ room, onClose, onUpdated }: Chann
   useEffect(() => {
     if (!room) return;
     setName(room.name || '');
-    setTopic(room.topic || '');
     setCategory(room.category || 'General');
     setSlowMode(room.slowMode || 0);
     setError(null);
   }, [room]);
+
+  useEffect(() => {
+    setTopic(openedTopic);
+  }, [openedTopic]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -41,9 +47,10 @@ export default function ChannelSettingsModal({ room, onClose, onUpdated }: Chann
     setError(null);
     setSaving(true);
     try {
+      const wireTopic = room.type === 'private' ? await sealRoomText(room.id, topic) : topic;
       const res = await api.put<{ room: Room }>(`/rooms/${room.id}/settings`, {
         name,
-        topic,
+        topic: wireTopic,
         category,
         slowMode: Number(slowMode),
       });

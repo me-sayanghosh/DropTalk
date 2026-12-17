@@ -6,6 +6,7 @@ import { api } from '../../../shared/utils';
 import PendingRequests from './PendingRequests';
 import { Room, RoomMember, User } from '../../../types';
 import SafetyNumberModal from './SafetyNumberModal';
+import RoomText from './RoomText';
 import { loadMemberIdentities, type MemberIdentity } from '../../../shared/utils/safetyNumber';
 
 interface OnlineEntry {
@@ -168,7 +169,11 @@ export default function ChannelMembersPage({
               <span className="cmp-hash">#</span>{room.name}
               <span className="cmp-sub">Members Directory</span>
             </h1>
-            {room.topic && <p className="cmp-topic">{room.topic}</p>}
+            {room.topic && (
+              <p className="cmp-topic">
+                <RoomText roomId={room.id} value={room.topic} />
+              </p>
+            )}
           </div>
         </div>
 

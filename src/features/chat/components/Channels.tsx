@@ -1,3 +1,4 @@
+import { readableRoomText } from '../../../shared/utils/sealedRoomText';
 import { useState, useEffect, useRef } from 'react';
 import { Pin, Heart, BellOff } from 'lucide-react';
 import { formatBadgeCount, formatCardTime } from '../../../shared/utils/dateUtils';
@@ -208,7 +209,7 @@ export default function Channels({
     const lastMsg = room.lastMessage;
     const previewText = lastMsg?.text
       ? `${lastMsg.senderUsername ? `${lastMsg.senderUsername}: ` : ''}${lastMsg.text}`
-      : room.topic || (room.type === 'private' ? 'Encrypted channel' : 'General discussion');
+      : readableRoomText(room.topic) || (room.type === 'private' ? 'Encrypted channel' : 'General discussion');
     const timeStr = formatCardTime(lastMsg?.createdAt);
 
     return (

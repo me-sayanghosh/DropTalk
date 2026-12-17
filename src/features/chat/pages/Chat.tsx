@@ -29,6 +29,7 @@ import UserProfileCard from '../components/UserProfileCard';
 import { uploadAttachment } from '../../../shared/utils/attachmentCrypto';
 import { isEncryptedDM } from '../../../shared/utils/dmCrypto';
 import KeyRestorePrompt from '../components/KeyRestorePrompt';
+import RoomText from '../components/RoomText';
 import CreateChannelModal from '../components/CreateChannelModal';
 import QuickSwitcherModal from '../components/QuickSwitcherModal';
 import KeyboardShortcutsModal from '../components/KeyboardShortcutsModal';
@@ -711,13 +712,13 @@ export default function Chat() {
                       </div>
                       <div className="header-room-meta">
                         {currentRoom.topic && (
-                          <span className="header-topic-tag" title={currentRoom.topic}>
+                          <span className="header-topic-tag">
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                               <line x1="12" y1="17" x2="12" y2="22"/>
                               <path d="M5 17h14l-1.5-6H6.5L5 17z"/>
                               <path d="M9 11V5a3 3 0 0 1 6 0v6"/>
                             </svg>{' '}
-                            {currentRoom.topic}
+                            <RoomText roomId={currentRoom.id} value={currentRoom.topic} />
                           </span>
                         )}
                         <span className="meta-pill">{currentRoom.category || 'General'}</span>

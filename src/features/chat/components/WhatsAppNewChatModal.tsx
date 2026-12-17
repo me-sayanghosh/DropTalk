@@ -1,5 +1,6 @@
 'use client';
 
+import { setupNewGroupEncryption } from '../../../shared/utils/sealedRoomText';
 import React, { useState, useEffect } from 'react';
 import { MessageSquarePlus } from 'lucide-react';
 import { api } from '../../../shared/utils/api';
@@ -74,11 +75,16 @@ export const WhatsAppNewChatModal: React.FC<WhatsAppNewChatModalProps> = ({
       setError(null);
       const res = await api.post('/rooms/create-group', {
         name: trimmed,
-        groupDescription: groupDescription.trim(),
         participantIds: selectedParticipants,
       });
 
       if (res.data?.room) {
+        // The group is encrypted, so the creator makes its key (and seals the description).
+        try {
+          await setupNewGroupEncryption(res.data.room.id, selectedParticipants, groupDescription);
+        } catch (keyErr) {
+          console.error('group encryption setup failed:', keyErr);
+        }
         onGroupCreated(res.data.room);
         onClose();
       }

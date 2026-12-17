@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import { Clock, Link2, Lock } from 'lucide-react';
 import { GroupPermissionKey, Room, User } from '../../../types';
+import RoomText from './RoomText';
 
 interface ContactInfoDrawerProps {
   room?: Room | null;
@@ -102,7 +103,9 @@ export const ContactInfoDrawer: React.FC<ContactInfoDrawerProps> = ({
           </div>
           <div className="text-sm text-[var(--wa-text-primary)] whitespace-pre-wrap">
             {isGroup
-              ? (room?.groupDescription || 'No description provided.')
+              ? room?.groupDescription
+                ? <RoomText roomId={room.id} value={room.groupDescription} />
+                : 'No description provided.'
               : (partner?.customStatus?.text || 'Hey there! I am using DropTalk.')}
           </div>
         </div>
