@@ -12,6 +12,9 @@ interface BlockedListUser {
   privacySettings?: { blockedUsers?: { toString(): string }[] };
 }
 
+// Inline data: URLs are stored in the status document; keep well under Mongo's 16 MB limit.
+const MAX_STATUS_MEDIA_URL_LENGTH = 10_000_000;
+
 function isSafeStatusMediaUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (/^\/uploads\/[a-zA-Z0-9._-]+$/.test(trimmed)) return true;
@@ -26,7 +29,7 @@ statusRouter.post('/create', requireAuth, async (req: Request, res: Response) =>
   try {
     const currentUserId = req.user.id;
     const { mediaUrl, mediaType = 'image', caption = '' } = req.body || {};
-    if (!mediaUrl || typeof mediaUrl !== 'string' || !isSafeStatusMediaUrl(mediaUrl)) {
+    if (!mediaUrl || typeof mediaUrl !== 'string' || mediaUrl.length > MAX_STATUS_MEDIA_URL_LENGTH || !isSafeStatusMediaUrl(mediaUrl)) {
       return res.status(400).json({ error: 'Valid mediaUrl is required' });
     }
     const normalizedMediaType = mediaType === 'video' ? 'video' : 'image';
@@ -142,20 +145,20 @@ statusRouter.post('/:id/view', requireAuth, async (req: Request, res: Response) 
       }
     }
 
-    const alreadyViewed = status.viewers.some((v) => {
-      const viewerRef = v.user as { _id?: { toString(): string }; toString(): string } | null;
-      return (viewerRef?._id?.toString() || viewerRef?.toString()) === currentUserId;
-    });
-
-    if (statusAuthorId !== currentUserId && !alreadyViewed) {
-      status.viewers.push({
-        user: new mongoose.Types.ObjectId(currentUserId),
-        viewedAt: new Date(),
-      });
-      await status.save();
+    let viewersCount = status.viewers.length;
+    if (statusAuthorId !== currentUserId) {
+      // Atomic add-if-absent: two concurrent view requests (or a double-fired
+      // client effect) could previously both push and double count the viewer.
+      const viewerObjectId = new mongoose.Types.ObjectId(currentUserId);
+      const updated = await Status.findOneAndUpdate(
+        { _id: statusId, 'viewers.user': { $ne: viewerObjectId } },
+        { $push: { viewers: { user: viewerObjectId, viewedAt: new Date() } } },
+        { new: true },
+      );
+      if (updated) viewersCount = updated.viewers.length;
     }
 
-    return res.json({ success: true, viewersCount: status.viewers.length });
+    return res.json({ success: true, viewersCount });
   } catch (err) {
     return res.status(500).json({ error: getErrorMessage(err, 'Failed to record view') });
   }
