@@ -12,6 +12,7 @@ import NavRail from '../../../shared/components/NavRail';
 import ProfileSettingsSection from '../components/ProfileSettingsSection';
 import AppearanceSettingsSection from '../components/AppearanceSettingsSection';
 import PrivacySettingsSection from '../components/PrivacySettingsSection';
+import EncryptionBackupSection from '../components/EncryptionBackupSection';
 import NotificationsSettingsSection from '../components/NotificationsSettingsSection';
 import ShortcutsSettingsSection from '../components/ShortcutsSettingsSection';
 import HelpFeedbackSection from '../components/HelpFeedbackSection';
@@ -265,7 +266,10 @@ export default function SettingsPage() {
                   <AppearanceSettingsSection theme={theme} onSelectTheme={setTheme} />
                 )}
                 {activeSection === 'privacy' && (
-                  <PrivacySettingsSection user={user} onUserUpdated={setUser} onLogout={logout} />
+                  <>
+                    <PrivacySettingsSection user={user} onUserUpdated={setUser} onLogout={logout} />
+                    <EncryptionBackupSection />
+                  </>
                 )}
                 {activeSection === 'notifications' && (
                   <NotificationsSettingsSection user={user} onUserUpdated={setUser} />

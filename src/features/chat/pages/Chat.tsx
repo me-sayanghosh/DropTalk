@@ -27,6 +27,7 @@ import NavRail from '../../../shared/components/NavRail';
 import ClassicChatModals from '../components/ClassicChatModals';
 import UserProfileCard from '../components/UserProfileCard';
 import { uploadAttachment } from '../../../shared/utils/attachmentCrypto';
+import KeyRestorePrompt from '../components/KeyRestorePrompt';
 import CreateChannelModal from '../components/CreateChannelModal';
 import QuickSwitcherModal from '../components/QuickSwitcherModal';
 import KeyboardShortcutsModal from '../components/KeyboardShortcutsModal';
@@ -428,6 +429,7 @@ export default function Chat() {
         />
 
         {/* Global Modals & Overlays */}
+        <KeyRestorePrompt />
         {showCreateModal && (
           <CreateChannelModal
             onClose={() => setShowCreateModal(false)}
@@ -474,6 +476,7 @@ export default function Chat() {
 
   return (
     <div className={`chat-app-shell mobile-view-${mobileActiveView}`}>
+      <KeyRestorePrompt />
       {/* Toast */}
       {dmRequestToast && (
         <div className="dm-toast">{dmRequestToast}</div>

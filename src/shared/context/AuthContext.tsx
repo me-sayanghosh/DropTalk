@@ -4,6 +4,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { connectSocket, disconnectSocket } from '../utils/socket';
 import { api, getAccessToken, getRefreshToken, setTokens, clearTokens } from '../utils/api';
 import { clearAllCryptoKeys } from '../utils/crypto';
+import { isLocalKeyUnbackedSync } from '../utils/keyBackup';
 import { cacheManager } from '../utils/cacheManager';
 import { STORAGE_KEYS } from '../utils/constants';
 import { User } from '../../types';
@@ -99,6 +100,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
+    // Logging out deletes this browser's encryption keys. Without a backup, history in
+    // private rooms stays unreadable until another member shares the keys again.
+    if (
+      typeof window !== 'undefined' &&
+      isLocalKeyUnbackedSync() &&
+      !window.confirm(
+        "Logging out removes your encryption keys from this device, and they aren't backed up.\n\n" +
+          'You won\'t be able to read your private rooms\' history until another member shares the keys with you again. ' +
+          'You can create a backup first under Settings > Privacy > Encryption Key Backup.\n\nLog out anyway?',
+      )
+    ) {
+      return;
+    }
     const refreshToken = getRefreshToken();
     const tokenNow = getAccessToken();
     if (tokenNow || refreshToken) {
