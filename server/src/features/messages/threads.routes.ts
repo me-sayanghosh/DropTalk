@@ -7,7 +7,7 @@ import { requireAuth } from '../../shared/middleware/auth';
 import { getIO } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
-import { MAX_MESSAGE_LENGTH, consumeSlowMode, sanitizeAttachments } from './messageRules';
+import { MAX_MESSAGE_LENGTH, attachmentRoomError, consumeSlowMode, sanitizeAttachments } from './messageRules';
 
 const DISAPPEARING_MS: Record<string, number> = {
   '24h': 24 * 60 * 60 * 1000,
@@ -93,6 +93,8 @@ async function handlePostThreadReply(req: Request, res: Response) {
 
     const room = await checkRoomAccess(roomId, req.user.id, res);
     if (!room) return;
+    const attachmentError = attachmentRoomError(room, safeAttachments);
+    if (attachmentError) return res.status(400).json({ error: attachmentError });
 
     if ((room.bannedUsers || []).some((b) => b.user.toString() === req.user.id)) {
       return res.status(403).json({ error: 'you are banned from this room' });

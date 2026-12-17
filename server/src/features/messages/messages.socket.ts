@@ -9,7 +9,7 @@ import { createNotification } from '../notifications/notifications.service';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
 import { parseMentions, resolveMentionIds } from './mentions';
-import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, previewForRoom, getDMBlockError, sanitizeAttachments } from './messageRules';
+import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, attachmentRoomError, consumeSlowMode, previewForRoom, getDMBlockError, sanitizeAttachments } from './messageRules';
 
 type AckFn = (payload: Record<string, unknown>) => void;
 
@@ -74,6 +74,8 @@ export function registerMessageHandlers(
 
         const room = await Room.findById(targetRoomId);
         if (!room) throw new Error('room not found');
+        const attachmentError = attachmentRoomError(room, safeAttachments);
+        if (attachmentError) throw new Error(attachmentError);
 
         const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id);
         if (isBanned) throw new Error('you are banned from this room');

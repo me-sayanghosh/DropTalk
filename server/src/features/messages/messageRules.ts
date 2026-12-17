@@ -81,9 +81,12 @@ export interface SanitizedAttachment {
   fileType: 'image' | 'video' | 'audio' | 'document';
   mimeType: string;
   size: number;
+  encrypted?: boolean;
+  meta?: string;
 }
 
 const MAX_ATTACHMENTS_PER_MESSAGE = 10;
+const MAX_ATTACHMENT_META_LENGTH = 4096;
 const ATTACHMENT_URL_REGEX = /^\/uploads\/[A-Za-z0-9._-]+$/;
 const ATTACHMENT_FILE_TYPES = ['image', 'video', 'audio', 'document'] as const;
 
@@ -103,6 +106,21 @@ export function sanitizeAttachments(raw: unknown): SanitizedAttachment[] | null 
     if (!item || typeof item !== 'object') return null;
     const a = item as Record<string, unknown>;
     if (typeof a.url !== 'string' || !ATTACHMENT_URL_REGEX.test(a.url)) return null;
+
+    if (a.encrypted === true) {
+      // The server cannot see inside, so reveal nothing: real name, type and size live in `meta`.
+      if (typeof a.meta !== 'string' || !a.meta || a.meta.length > MAX_ATTACHMENT_META_LENGTH) return null;
+      cleaned.push({
+        url: a.url,
+        filename: 'encrypted',
+        fileType: 'document',
+        mimeType: 'application/octet-stream',
+        size: typeof a.size === 'number' && Number.isFinite(a.size) && a.size >= 0 ? a.size : 0,
+        encrypted: true,
+        meta: a.meta,
+      });
+      continue;
+    }
     const filename = typeof a.filename === 'string' && a.filename.trim() ? a.filename.trim().slice(0, 255) : a.url.split('/').pop() || 'file';
     const fileType = ATTACHMENT_FILE_TYPES.includes(a.fileType as (typeof ATTACHMENT_FILE_TYPES)[number])
       ? (a.fileType as SanitizedAttachment['fileType'])
@@ -116,4 +134,22 @@ export function sanitizeAttachments(raw: unknown): SanitizedAttachment[] | null 
     });
   }
   return cleaned;
+}
+
+/**
+ * Files in a private room must be encrypted by the sender (otherwise they would sit in
+ * /uploads as readable plaintext), and encrypted files only make sense in private rooms.
+ * Returns an error message, or null when the attachments are acceptable for the room.
+ */
+export function attachmentRoomError(
+  room: { type?: string | null },
+  attachments: SanitizedAttachment[],
+): string | null {
+  if (attachments.length === 0) return null;
+  if (room.type === 'private') {
+    if (attachments.some((a) => !a.encrypted)) return 'attachments in private rooms must be encrypted';
+  } else if (attachments.some((a) => a.encrypted)) {
+    return 'encrypted attachments are only allowed in private rooms';
+  }
+  return null;
 }

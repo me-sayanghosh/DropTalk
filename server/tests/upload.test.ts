@@ -117,6 +117,31 @@ afterAll(async () => {
 });
 
 describe('Upload API (/api/upload)', () => {
+  test('POST /api/upload/encrypted stores opaque bytes as .enc and reveals nothing about them', async () => {
+    const token = makeToken(alice);
+    const res = await sendMultipart('/api/upload/encrypted', token, [
+      { name: 'file', filename: 'encrypted.enc', contentType: 'application/octet-stream', data: Buffer.from([1, 2, 3, 4, 5]) },
+    ]);
+    expect(res.status).toBe(200);
+    expect(res.body.attachment).toMatchObject({
+      filename: 'encrypted',
+      fileType: 'document',
+      mimeType: 'application/octet-stream',
+      size: 5,
+      encrypted: true,
+    });
+    expect(res.body.attachment.url).toMatch(/^\/uploads\/[0-9a-f-]+\.enc$/);
+    uploadedFilenames.push(path.basename(res.body.attachment.url));
+  });
+
+  test('POST /api/upload/encrypted refuses anything that is not opaque bytes', async () => {
+    const token = makeToken(alice);
+    const res = await sendMultipart('/api/upload/encrypted', token, [
+      { name: 'file', filename: 'avatar.png', contentType: 'image/png', data: 'not-encrypted' },
+    ]);
+    expect(res.status).toBe(400);
+  });
+
   test('POST /api/upload uploads a single image file successfully', async () => {
     const token = makeToken(alice);
 

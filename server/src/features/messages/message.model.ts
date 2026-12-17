@@ -13,6 +13,10 @@ const messageSchema = new mongoose.Schema(
         fileType: { type: String, enum: ['image', 'video', 'audio', 'document'], default: 'document' },
         mimeType: { type: String, default: '' },
         size: { type: Number, default: 0 },
+        // End-to-end encrypted file: `url` points at ciphertext and `meta` is the
+        // encrypted JSON (real filename, type, size) that only room members can read.
+        encrypted: { type: Boolean, default: false },
+        meta: { type: String, default: '', maxlength: 4096 },
       },
     ],
     parentMessage: { type: mongoose.Schema.Types.ObjectId, ref: 'Message', default: null },

@@ -10,7 +10,7 @@ import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { createNotification } from '../notifications/notifications.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 import { parseMentions, resolveMentionIds } from './mentions';
-import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, previewForRoom, sanitizeAttachments } from './messageRules';
+import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, attachmentRoomError, consumeSlowMode, previewForRoom, sanitizeAttachments } from './messageRules';
 
 const router = Router();
 
@@ -218,6 +218,8 @@ router.post('/:roomId/messages', async (req, res) => {
 
     const room = await Room.findById(roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
+    const attachmentError = attachmentRoomError(room, safeAttachments);
+    if (attachmentError) return res.status(400).json({ error: attachmentError });
 
     const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === req.user.id);
     if (isBanned) return res.status(403).json({ error: 'you are banned from this room' });

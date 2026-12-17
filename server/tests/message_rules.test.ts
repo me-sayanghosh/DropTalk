@@ -147,3 +147,42 @@ describe('sanitizeAttachments', () => {
     expect(sanitizeAttachments(Array.from({ length: 11 }, () => ({ url: '/uploads/a.png' })))).toBeNull();
   });
 });
+
+describe('encrypted attachments', () => {
+  test('sanitizeAttachments hides the real file details of encrypted files', () => {
+    const out = sanitizeAttachments([
+      { url: '/uploads/abc.enc', filename: 'tax-return.pdf', fileType: 'document', mimeType: 'application/pdf', size: 99, encrypted: true, meta: 'ZW5j' },
+    ]);
+    expect(out).toEqual([
+      { url: '/uploads/abc.enc', filename: 'encrypted', fileType: 'document', mimeType: 'application/octet-stream', size: 99, encrypted: true, meta: 'ZW5j' },
+    ]);
+    // An encrypted file without its metadata is unusable and rejected
+    expect(sanitizeAttachments([{ url: '/uploads/abc.enc', encrypted: true }])).toBeNull();
+    expect(sanitizeAttachments([{ url: '/uploads/abc.enc', encrypted: true, meta: 'x'.repeat(5000) }])).toBeNull();
+  });
+
+  test('private rooms only accept encrypted files, other rooms only plain ones', async () => {
+    const sender = await User.create({ username: 'enc_sender', email: 'enc_s@test.com' });
+    const members = [{ user: sender._id, role: 'owner' }];
+    const priv = await Room.create({ name: 'enc-private', createdBy: sender._id, type: 'private', members });
+    const pub = await Room.create({ name: 'enc-public', createdBy: sender._id, type: 'public', members });
+    const plain = { url: '/uploads/pic.png', filename: 'pic.png', fileType: 'image' };
+    const encrypted = { url: '/uploads/abc.enc', encrypted: true, meta: 'ZW5j', size: 12 };
+
+    const post = (roomId: any, attachments: any[]) =>
+      call('POST', `/api/rooms/${roomId}/messages`, token(sender), { text: '', attachments });
+
+    const plainInPrivate = await post(priv._id, [plain]);
+    expect(plainInPrivate.status).toBe(400);
+    expect(plainInPrivate.body.error).toMatch(/must be encrypted/);
+
+    const encryptedInPublic = await post(pub._id, [encrypted]);
+    expect(encryptedInPublic.status).toBe(400);
+
+    const ok = await post(priv._id, [encrypted]);
+    expect(ok.status).toBe(201);
+    expect(ok.body.message.attachments[0]).toMatchObject({ encrypted: true, meta: 'ZW5j', filename: 'encrypted' });
+
+    expect((await post(pub._id, [plain])).status).toBe(201);
+  });
+});

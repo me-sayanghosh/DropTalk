@@ -97,7 +97,47 @@ function serializeUploadedFile(file: UploadedFileInfo) {
   };
 }
 
+// End-to-end encrypted files: the client encrypts in the browser and uploads opaque
+// bytes, so there is nothing to validate beyond size. Stored as .enc and served as a download.
+const MAX_ENCRYPTED_UPLOAD_BYTES = 50 * 1024 * 1024 + 1024;
+const uploadEncrypted = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadsDir),
+    filename: (_req, _file, cb) => cb(null, `${uuidv4()}.enc`),
+  }),
+  limits: { fileSize: MAX_ENCRYPTED_UPLOAD_BYTES },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype !== 'application/octet-stream') {
+      cb(new Error('Encrypted uploads must be application/octet-stream'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
 router.use(requireAuth);
+
+router.post('/encrypted', uploadEncrypted.single('file'), (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No file uploaded' });
+    }
+    res.json({
+      ok: true,
+      attachment: {
+        url: `/uploads/${req.file.filename}`,
+        filename: 'encrypted',
+        fileType: 'document',
+        mimeType: 'application/octet-stream',
+        size: req.file.size,
+        encrypted: true,
+      },
+    });
+  } catch (err) {
+    console.error('[upload] encrypted error:', getErrorMessage(err));
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
 
 router.post('/', upload.single('file'), (req, res) => {
   try {
