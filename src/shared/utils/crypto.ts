@@ -98,10 +98,49 @@ export async function generateRoomKey(): Promise<CryptoKey> {
   return window.crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
 }
 
+/**
+ * Length hiding. Encryption keeps the content secret but not its length, and a 5-byte
+ * "ok" looks very different from a 2000-byte paragraph. Plaintext is framed as
+ * [0x01][4-byte length][data][zero padding] and padded with the Padme scheme, which
+ * rounds lengths to coarse steps (at most ~12% overhead) so the ciphertext length only
+ * reveals a rough size class. Data from before this existed has no frame and is
+ * recognised by the frame not checking out.
+ */
+const FRAME_MARKER = 0x01;
+const FRAME_HEADER = 5;
+const MIN_TEXT_FRAME = 64;
+
+export function padmeLength(length: number): number {
+  if (length < 2) return length;
+  const e = Math.floor(Math.log2(length));
+  const s = Math.floor(Math.log2(e)) + 1;
+  const lastBits = e - s;
+  const step = 2 ** lastBits;
+  return Math.ceil(length / step) * step;
+}
+
+export function frameForPadding(data: Uint8Array, minLength = 0): Uint8Array {
+  const total = Math.max(padmeLength(FRAME_HEADER + data.length), minLength);
+  const out = new Uint8Array(total);
+  out[0] = FRAME_MARKER;
+  new DataView(out.buffer).setUint32(1, data.length, false);
+  out.set(data, FRAME_HEADER);
+  return out;
+}
+
+/** Returns the original bytes, or null when the data was never framed (older messages). */
+export function unframePadding(framed: Uint8Array, minLength = 0): Uint8Array | null {
+  if (framed.length < FRAME_HEADER || framed[0] !== FRAME_MARKER) return null;
+  const length = new DataView(framed.buffer, framed.byteOffset, framed.byteLength).getUint32(1, false);
+  if (FRAME_HEADER + length > framed.length) return null;
+  if (Math.max(padmeLength(FRAME_HEADER + length), minLength) !== framed.length) return null;
+  return framed.subarray(FRAME_HEADER, FRAME_HEADER + length);
+}
+
 export async function encryptText(aesKey: CryptoKey, plaintext: string): Promise<string> {
   const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const encoded = new TextEncoder().encode(plaintext);
-  const ciphertext = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, encoded);
+  const encoded = frameForPadding(new TextEncoder().encode(plaintext), MIN_TEXT_FRAME);
+  const ciphertext = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, encoded as BufferSource);
   const combined = new Uint8Array(iv.length + ciphertext.byteLength);
   combined.set(iv, 0);
   combined.set(new Uint8Array(ciphertext), iv.length);
@@ -114,8 +153,8 @@ export async function decryptText(aesKey: CryptoKey, ciphertextBase64: string): 
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   const iv = bytes.slice(0, 12);
   const ciphertext = bytes.slice(12);
-  const decrypted = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, ciphertext);
-  return new TextDecoder().decode(decrypted);
+  const decrypted = new Uint8Array(await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, ciphertext));
+  return new TextDecoder().decode(unframePadding(decrypted, MIN_TEXT_FRAME) ?? decrypted);
 }
 
 // Each room has a keyring: one AES key per epoch. A new epoch starts whenever a member
@@ -123,7 +162,8 @@ export async function decryptText(aesKey: CryptoKey, ciphertextBase64: string): 
 // older keys stay around to read history.
 export async function encryptBytes(aesKey: CryptoKey, data: ArrayBuffer): Promise<Uint8Array> {
   const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, data);
+  const framed = frameForPadding(new Uint8Array(data));
+  const ciphertext = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, framed as BufferSource);
   const combined = new Uint8Array(iv.length + ciphertext.byteLength);
   combined.set(iv, 0);
   combined.set(new Uint8Array(ciphertext), iv.length);
@@ -194,7 +234,9 @@ export async function decryptRoomBytes(roomId: string, data: ArrayBuffer): Promi
   let lastError: unknown;
   for (const { key } of ring) {
     try {
-      return await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+      const decrypted = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+      const original = unframePadding(new Uint8Array(decrypted));
+      return original ? (original.slice().buffer as ArrayBuffer) : decrypted;
     } catch (err) {
       lastError = err;
     }

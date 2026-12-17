@@ -164,7 +164,7 @@ describe('encrypted attachments', () => {
       { url: '/uploads/abc.enc', filename: 'tax-return.pdf', fileType: 'document', mimeType: 'application/pdf', size: 99, encrypted: true, meta: 'ZW5j' },
     ]);
     expect(out).toEqual([
-      { url: '/uploads/abc.enc', filename: 'encrypted', fileType: 'document', mimeType: 'application/octet-stream', size: 99, encrypted: true, meta: 'ZW5j' },
+      { url: '/uploads/abc.enc', filename: 'encrypted', fileType: 'document', mimeType: 'application/octet-stream', size: 0, encrypted: true, meta: 'ZW5j' },
     ]);
     // An encrypted file without its metadata is unusable and rejected
     expect(sanitizeAttachments([{ url: '/uploads/abc.enc', encrypted: true }])).toBeNull();

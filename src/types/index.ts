@@ -180,6 +180,8 @@ export interface Message {
     address?: string;
   };
   caption?: string;
+  /** Sealed caption/location/voice details (encrypted chats only). */
+  extras?: string;
   createdAt?: string;
   updatedAt?: string;
   encrypted?: boolean;

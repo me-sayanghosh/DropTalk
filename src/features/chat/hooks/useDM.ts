@@ -7,6 +7,7 @@ import { onSocketChange } from '../../../shared/utils/socket';
 import { cacheManager } from '../../../shared/utils/cacheManager';
 import { Room, Message, Attachment, Reaction } from '../../../types';
 import { toWireAttachment } from '../../../shared/utils/attachmentCrypto';
+import { hasExtras, sealExtras, type MessageExtras } from '../../../shared/utils/sealedExtras';
 import {
   decryptDmMessage,
   decryptDmMessages,
@@ -204,19 +205,28 @@ export default function useDM() {
       const encrypted = isEncryptedDM(currentDM);
       try {
         let wireText = text.trim();
+        let sealed: string | undefined;
         if (encrypted) {
           // Never fall back to plaintext in an encrypted conversation.
           if (!(await ensureDmKey(roomIdStr))) throw new Error('encryption key not available');
-          if (wireText) wireText = await encryptDmText(roomIdStr, wireText);
+          const extras: MessageExtras = {
+            location,
+            ...(isVoiceNote
+              ? { voiceDuration: voiceMeta?.voiceDuration || 0, voiceWaveform: voiceMeta?.voiceWaveform || [] }
+              : {}),
+          };
+          if (wireText || hasExtras(extras)) wireText = await encryptDmText(roomIdStr, wireText);
+          sealed = await sealExtras(roomIdStr, extras);
         }
         const sent: Message = await sendDMMessageHttp(roomIdStr, {
           text: wireText,
           attachments: attachments.map(toWireAttachment),
           clientMsgId,
-          location,
+          location: sealed ? undefined : location,
           isVoiceNote: !!isVoiceNote,
-          voiceDuration: voiceMeta?.voiceDuration || 0,
-          voiceWaveform: voiceMeta?.voiceWaveform || [],
+          voiceDuration: sealed ? 0 : voiceMeta?.voiceDuration || 0,
+          voiceWaveform: sealed ? [] : voiceMeta?.voiceWaveform || [],
+          ...(sealed ? { extras: sealed } : {}),
         });
         const confirmedMsg = encrypted && sent ? await decryptDmMessage(roomIdStr, sent) : sent;
 

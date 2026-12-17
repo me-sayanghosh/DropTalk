@@ -13,6 +13,7 @@ import {
 } from './crypto';
 import { getKeyBackupStatus, hasLocalKeyPair } from './keyBackup';
 import { keyFingerprint, publishIdentityKey, getKeyTrust, rememberSeenKey } from './safetyNumber';
+import { applyExtras, openExtras } from './sealedExtras';
 
 /**
  * End-to-end encryption for direct messages.
@@ -114,8 +115,9 @@ export async function decryptDmMessage(roomId: string, message: Message): Promis
   if (!getRoomKey(roomId)) {
     return message.text ? { ...message, text: '🔒 Waiting for the encryption key…' } : message;
   }
-  const next: Message = { ...message };
+  let next: Message = { ...message };
   if (message.text) next.text = await safeDecrypt(roomId, message.text);
+  if (message.extras) next = applyExtras(next, await openExtras(roomId, message.extras));
   const reply = (message as { replyToData?: { text?: string } | null }).replyToData;
   if (reply?.text) {
     (next as { replyToData?: unknown }).replyToData = { ...reply, text: await safeDecrypt(roomId, reply.text) };

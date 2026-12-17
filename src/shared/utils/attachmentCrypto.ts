@@ -82,7 +82,6 @@ export function toWireAttachment(att: Attachment): Attachment {
     filename: 'encrypted',
     fileType: 'document',
     mimeType: 'application/octet-stream',
-    size: att.size,
     encrypted: true,
     meta: att.meta,
   };

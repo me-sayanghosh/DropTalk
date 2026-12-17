@@ -116,7 +116,8 @@ export function sanitizeAttachments(raw: unknown): SanitizedAttachment[] | null 
         filename: 'encrypted',
         fileType: 'document',
         mimeType: 'application/octet-stream',
-        size: typeof a.size === 'number' && Number.isFinite(a.size) && a.size >= 0 ? a.size : 0,
+        // The sender's own idea of the size would be the real, unpadded one.
+        size: 0,
         encrypted: true,
         meta: a.meta,
       });

@@ -32,6 +32,7 @@ import {
 import { toWireAttachment } from '../../../shared/utils/attachmentCrypto';
 import { loadMemberIdentities, publishIdentityKey } from '../../../shared/utils/safetyNumber';
 import { startDM } from '../../../shared/utils/dmCrypto';
+import { applyExtras, hasExtras, openExtras, sealExtras, type MessageExtras } from '../../../shared/utils/sealedExtras';
 import { extractMentionIds } from '../../../shared/utils/mentionIds';
 import { cacheManager } from '../../../shared/utils/cacheManager';
 import type {
@@ -149,6 +150,7 @@ export default function useChat() {
   const [threadMessage, setThreadMessage] = useState<Message | null>(null);
   const [threadCounts, setThreadCounts] = useState<Record<string, number>>({});
   const [decryptedMessages, setDecryptedMessages] = useState<Record<string, string>>({});
+  const [decryptedExtras, setDecryptedExtras] = useState<Record<string, MessageExtras>>({});
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
   const [currentInput, setCurrentInput] = useState('');
@@ -268,7 +270,12 @@ export default function useChat() {
   }, [fetchRooms]);
 
   async function maybeDecrypt(roomId: string, message: Message) {
-    if (!getRoomKey(roomId) || !message.text || message.deleted) return;
+    if (!getRoomKey(roomId) || (!message.text && !message.extras) || message.deleted) return;
+    if (message.extras) {
+      const opened = await openExtras(roomId, message.extras);
+      if (opened) setDecryptedExtras((prev) => ({ ...prev, [message.id]: opened }));
+    }
+    if (!message.text) return;
     try {
       const text = await decryptRoomText(roomId, message.text);
       setDecryptedMessages((prev) => ({ ...prev, [message.id]: text }));
@@ -279,7 +286,7 @@ export default function useChat() {
 
   function decryptLoadedMessages(roomId: string, loaded: Message[]) {
     for (const msg of loaded) {
-      if (!msg.deleted && msg.text) {
+      if (!msg.deleted && (msg.text || msg.extras)) {
         maybeDecrypt(roomId, msg);
       }
     }
@@ -554,7 +561,7 @@ export default function useChat() {
             return [...prev, message];
           });
           cacheManager.appendRoomMessage(roomId, message);
-          if (currentRoomRef.current && getRoomKey(currentRoomRef.current) && message.text) {
+          if (currentRoomRef.current && getRoomKey(currentRoomRef.current) && (message.text || message.extras)) {
             maybeDecrypt(currentRoomRef.current, message);
           }
         }
@@ -883,7 +890,7 @@ export default function useChat() {
             });
 
             for (const msg of newMsgs) {
-              if (getRoomKey(roomId) && !msg.deleted && msg.text) {
+              if (getRoomKey(roomId) && !msg.deleted && (msg.text || msg.extras)) {
                 maybeDecrypt(roomId, msg);
               }
             }
@@ -1061,7 +1068,19 @@ export default function useChat() {
         ? extractMentionIds(textToSend, membersRef.current, userRef.current?.id)
         : [];
 
-    if (currentRoom.type === 'private' && textToSend) {
+    // Details that would reveal what a message contains travel sealed in encrypted rooms.
+    const extrasToSeal: MessageExtras =
+      currentRoom.type === 'private'
+        ? {
+            location: location || undefined,
+            ...(isVoiceNote
+              ? { voiceDuration: voiceMeta?.voiceDuration || 0, voiceWaveform: voiceMeta?.voiceWaveform || [] }
+              : {}),
+          }
+        : {};
+    let sealedExtras: string | undefined;
+
+    if (currentRoom.type === 'private' && (textToSend || hasExtras(extrasToSeal))) {
       // Never fall back to plaintext in an end-to-end encrypted room: if the room
       // key has not arrived yet, refuse to send instead of leaking the message.
       const aesKey = getRoomKey(currentRoom.id);
@@ -1075,6 +1094,7 @@ export default function useChat() {
       }
       try {
         textToSend = await encryptText(aesKey, textToSend);
+        sealedExtras = await sealExtras(currentRoom.id, extrasToSeal);
       } catch (err) {
         console.error('encrypt failed:', err);
         return;
@@ -1087,10 +1107,12 @@ export default function useChat() {
       text: textToSend,
       attachments: (attachments || []).map(toWireAttachment),
       clientMsgId,
-      location: location || undefined,
+      // In encrypted rooms these travel inside `extras`; the server refuses them in the clear.
+      location: sealedExtras ? undefined : location || undefined,
       isVoiceNote: !!isVoiceNote,
-      voiceDuration: voiceMeta?.voiceDuration || 0,
-      voiceWaveform: voiceMeta?.voiceWaveform || [],
+      voiceDuration: sealedExtras ? 0 : voiceMeta?.voiceDuration || 0,
+      voiceWaveform: sealedExtras ? [] : voiceMeta?.voiceWaveform || [],
+      ...(sealedExtras ? { extras: sealedExtras } : {}),
       ...(replyTo?.id ? { replyTo: replyTo.id } : {}),
       ...(mentionIds.length > 0 ? { mentions: mentionIds } : {}),
     };
@@ -1207,7 +1229,7 @@ export default function useChat() {
           // Decrypt if private room
           if (getRoomKey(roomId)) {
             for (const msg of incoming) {
-              if (!msg.deleted && msg.text) {
+              if (!msg.deleted && (msg.text || msg.extras)) {
                 maybeDecrypt(roomId, msg);
               }
             }
@@ -1466,10 +1488,11 @@ export default function useChat() {
   }
 
   const displayMessages = messages.map((m) => {
+    const withExtras = decryptedExtras[m.id] ? applyExtras(m, decryptedExtras[m.id]) : m;
     if (decryptedMessages[m.id]) {
-      return { ...m, text: decryptedMessages[m.id] };
+      return { ...withExtras, text: decryptedMessages[m.id] };
     }
-    return m;
+    return withExtras;
   });
 
   const markRoomAsRead = useCallback((roomId: string) => {
