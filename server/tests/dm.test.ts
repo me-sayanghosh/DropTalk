@@ -307,3 +307,53 @@ describe('End-to-end encrypted DMs', () => {
     expect(convos.body.conversations[0].dmEncrypted).toBe(false);
   });
 });
+
+describe('Upgrading an older DM to end-to-end encryption', () => {
+  const enc = { selfKey: 'self-envelope', partnerKey: 'partner-envelope' };
+
+  async function plainDm() {
+    const first = await request('POST', '/api/dm/send', makeToken(alice), { toUserId: bob._id.toString(), text: 'old plain message' });
+    await request('POST', `/api/dm/${first.body.room.id}/accept`, makeToken(bob));
+    return first.body.room.id as string;
+  }
+
+  test('either person can switch it on; it stores both keys and keeps old messages untouched', async () => {
+    const roomId = await plainDm();
+    const res = await request('POST', `/api/dm/${roomId}/encrypt`, makeToken(bob), { encryption: enc });
+    expect(res.status).toBe(200);
+    expect(res.body.room.dmEncrypted).toBe(true);
+    expect(res.body.room.dmEncryptedAt).toBeTruthy();
+
+    const room: any = await Room.findById(roomId);
+    const byUser = Object.fromEntries(room.encryptedKeys.map((k: any) => [k.user.toString(), k.key]));
+    expect(byUser[bob._id.toString()]).toBe('self-envelope');
+    expect(byUser[alice._id.toString()]).toBe('partner-envelope');
+    expect((await Message.findOne({ room: roomId }))?.text).toBe('old plain message');
+  });
+
+  test('afterwards the room is encrypted: previews are hidden and plain files are refused', async () => {
+    const roomId = await plainDm();
+    await request('POST', `/api/dm/${roomId}/encrypt`, makeToken(alice), { encryption: enc });
+    const convos = await request('GET', '/api/dm/conversations', makeToken(bob));
+    expect(convos.body.conversations[0].lastMessage.text).toBe('Encrypted message');
+    const plainFile = await request('POST', `/api/dm/${roomId}/messages`, makeToken(alice), {
+      text: 'x',
+      attachments: [{ url: '/uploads/a.png', filename: 'a.png', fileType: 'image' }],
+    });
+    expect(plainFile.status).toBe(400);
+  });
+
+  test('it cannot be done twice, undone, or by someone outside the chat, and needs valid keys', async () => {
+    const roomId = await plainDm();
+    const { User } = await import('../src/features/auth/user.model');
+    const outsider = await User.create({ username: 'outsider_dm', email: 'outsider_dm@test.com' });
+    expect((await request('POST', `/api/dm/${roomId}/encrypt`, makeToken(outsider), { encryption: enc })).status).toBe(404);
+    expect((await request('POST', `/api/dm/${roomId}/encrypt`, makeToken(alice), { encryption: { selfKey: 'a' } })).status).toBe(400);
+    expect((await request('POST', `/api/dm/${roomId}/encrypt`, makeToken(alice), { encryption: { selfKey: 'a', partnerKey: 'b'.repeat(5000) } })).status).toBe(400);
+    expect((await request('POST', `/api/dm/${roomId}/encrypt`, makeToken(alice), { encryption: enc })).status).toBe(200);
+    const again = await request('POST', `/api/dm/${roomId}/encrypt`, makeToken(bob), { encryption: { selfKey: 'x', partnerKey: 'y' } });
+    expect(again.status).toBe(409);
+    const room: any = await Room.findById(roomId);
+    expect(room.encryptedKeys.map((k: any) => k.key).sort()).toEqual(['partner-envelope', 'self-envelope']);
+  });
+});

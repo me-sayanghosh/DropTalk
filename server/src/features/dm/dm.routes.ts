@@ -349,6 +349,62 @@ router.post('/:roomId/accept', async (req, res) => {
   }
 });
 
+// Switch an existing plain conversation to end-to-end encryption. Messages from before
+// stay as they are (the server has already seen them); everything after is encrypted.
+// It can only be turned on, never off, and only the two people in the chat can do it.
+router.post('/:roomId/encrypt', async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { encryption } = req.body || {};
+    if (
+      !encryption ||
+      typeof encryption.selfKey !== 'string' ||
+      typeof encryption.partnerKey !== 'string' ||
+      !encryption.selfKey ||
+      !encryption.partnerKey ||
+      encryption.selfKey.length > MAX_KEY_ENVELOPE_LENGTH ||
+      encryption.partnerKey.length > MAX_KEY_ENVELOPE_LENGTH
+    ) {
+      return res.status(400).json({ error: 'invalid encryption keys' });
+    }
+    const room = await Room.findOne({ _id: req.params.roomId, isDM: true, 'members.user': userId });
+    if (!room) return res.status(404).json({ error: 'DM not found' });
+    const partnerMember = (room.members || []).find((m) => m.user.toString() !== userId);
+    if (!partnerMember) return res.status(400).json({ error: 'DM has no other participant' });
+    if (room.dmEncrypted) return res.status(409).json({ error: 'already encrypted', code: 'already_encrypted' });
+    if (await checkDMBlockStatus(userId, partnerMember.user.toString(), res)) return;
+
+    const upgraded = await Room.findOneAndUpdate(
+      { _id: room._id, dmEncrypted: { $ne: true } },
+      {
+        $set: {
+          dmEncrypted: true,
+          dmEncryptedAt: new Date(),
+          encryptedKeys: [
+            { user: userId, key: encryption.selfKey, keyId: generateKeyId(), epoch: 1 },
+            { user: partnerMember.user, key: encryption.partnerKey, keyId: generateKeyId(), epoch: 1 },
+          ],
+        },
+      },
+      { new: true },
+    );
+    if (!upgraded) return res.status(409).json({ error: 'already encrypted', code: 'already_encrypted' });
+    cacheService.delete(`msgs:${room._id.toString()}:*`);
+
+    const summary = upgraded.toClient();
+    const io = getIO();
+    if (io) {
+      for (const m of upgraded.members) {
+        io.to(`user:${m.user.toString()}`).emit('dm:encrypted', { roomId: upgraded._id.toString(), room: summary });
+      }
+    }
+    res.json({ room: summary });
+  } catch (err) {
+    console.error('[dm] encrypt error:', getErrorMessage(err));
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 router.delete('/:roomId', async (req, res) => {
   try {
     const userId = req.user.id;

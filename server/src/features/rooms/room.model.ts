@@ -11,6 +11,8 @@ const roomSchema = new mongoose.Schema(
     dmInitiator: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     // True for DMs created with a room key; older DMs hold plaintext.
     dmEncrypted: { type: Boolean, default: false },
+    // When an older conversation was upgraded: messages before it are plaintext history.
+    dmEncryptedAt: { type: Date, default: null },
     members: [
       {
         user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -104,6 +106,7 @@ roomSchema.methods.toSummary = function () {
     dmStatus: this.dmStatus || 'accepted',
     dmInitiator: this.dmInitiator ? this.dmInitiator.toString() : null,
     dmEncrypted: !!this.dmEncrypted,
+    dmEncryptedAt: this.dmEncryptedAt || null,
     topic: this.topic || '',
     category: this.category || 'General',
     slowMode: this.slowMode || 0,
