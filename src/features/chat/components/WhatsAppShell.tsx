@@ -555,16 +555,16 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
             className="h-full shrink-0"
           >
             <ContactInfoDrawer
+              // An open DM wins over a channel that is still selected in the background.
               room={
-                effectiveActiveRoom ||
-                (effectiveActiveDM
+                effectiveActiveDM
                   ? ({
                       ...(effectiveActiveDM.room || effectiveActiveDM),
                       isDM: true,
                       dmEncrypted: effectiveActiveDM.dmEncrypted,
                       dmEncryptedAt: effectiveActiveDM.dmEncryptedAt,
                     } as Room)
-                  : undefined)
+                  : effectiveActiveRoom
               }
               partner={currentPartner}
               currentUserId={myId}
@@ -589,7 +589,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                 }
               }}
               onLeaveRoom={() => {
-                if (effectiveActiveRoom?.id) {
+                if (!effectiveActiveDM && effectiveActiveRoom?.id) {
                   onLeaveRoom?.(effectiveActiveRoom.id);
                   setShowRightDrawer(false);
                 }
@@ -608,7 +608,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                   : undefined
               }
               onChangePermission={async (key, level) => {
-                if (!effectiveActiveRoom?.id) return;
+                if (effectiveActiveDM || !effectiveActiveRoom?.id) return;
                 const roomId = effectiveActiveRoom.id;
                 try {
                   const res = await api.put<{ room?: Room }>(`/rooms/${roomId}/permissions`, {
