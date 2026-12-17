@@ -42,13 +42,13 @@ const roomSchema = new mongoose.Schema(
       },
     ],
     pinnedMessages: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Message' }],
-    topic: { type: String, default: '', maxlength: 250 },
+    topic: { type: String, default: '', maxlength: 2048 },
     category: { type: String, default: 'General', maxlength: 50 },
     slowMode: { type: Number, default: 0 },
     expiresAt: { type: Date, default: null },
     disappearingTimer: { type: String, enum: ['off', '24h', '7d', '90d'], default: 'off' },
     groupIcon: { type: String, default: '' },
-    groupDescription: { type: String, default: '', maxlength: 500 },
+    groupDescription: { type: String, default: '', maxlength: 2048 },
     onlyAdminsCanMessage: { type: Boolean, default: false },
     // What non-admin members may do; unset values fall back to resolvePermissions' defaults.
     permissions: {

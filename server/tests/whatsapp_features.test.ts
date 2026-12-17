@@ -197,7 +197,6 @@ describe('WhatsApp Group Management & Permissions', () => {
     const res = await request('POST', '/api/rooms/create-group', makeToken(userA), {
       name: 'Trip to Mountains',
       participantIds: [userB._id.toString(), userC._id.toString()],
-      groupDescription: 'Planning the hiking trip',
     });
 
     expect(res.status).toBe(201);
@@ -242,7 +241,6 @@ describe('WhatsApp Group Management & Permissions', () => {
   test('Invite code preview and join flow', async () => {
     const groupRes = await request('POST', '/api/rooms/create-group', makeToken(userA), {
       name: 'Open Community',
-      groupDescription: 'Welcome all members',
     });
     const linkRes = await request('POST', `/api/rooms/${groupRes.body.room.id}/invite-code`, makeToken(userA), {
       requiresApproval: false,

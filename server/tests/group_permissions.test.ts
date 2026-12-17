@@ -175,10 +175,10 @@ describe('enforcement', () => {
 
   test('members edit group info only when editInfo allows it, and never slow mode', async () => {
     const room = await makeRoom();
-    expect((await call('PUT', `/api/rooms/${room._id}/group-info`, member, { groupDescription: 'hi' })).status).toBe(403);
+    expect((await call('PUT', `/api/rooms/${room._id}/group-info`, member, { groupDescription: 'enc:v1:aGk=' })).status).toBe(403);
     await call('PUT', `/api/rooms/${room._id}/permissions`, owner, { permissions: { editInfo: 'everyone' } });
-    expect((await call('PUT', `/api/rooms/${room._id}/group-info`, member, { groupDescription: 'hi' })).status).toBe(200);
-    expect((await call('PUT', `/api/rooms/${room._id}/settings`, member, { topic: 'new topic' })).status).toBe(200);
+    expect((await call('PUT', `/api/rooms/${room._id}/group-info`, member, { groupDescription: 'enc:v1:aGk=' })).status).toBe(200);
+    expect((await call('PUT', `/api/rooms/${room._id}/settings`, member, { topic: 'enc:v1:dG9waWM=' })).status).toBe(200);
     expect((await call('PUT', `/api/rooms/${room._id}/settings`, member, { slowMode: 30 })).status).toBe(403);
   });
 
@@ -196,5 +196,38 @@ describe('enforcement', () => {
     // Viewing is allowed, changing is not
     expect((await call('DELETE', `/api/rooms/${room._id}/invite-code`, member)).status).toBe(403);
     expect((await call('POST', `/api/rooms/${room._id}/invite-code`, member, { regenerate: true })).status).toBe(403);
+  });
+});
+
+describe('sealed topic and description', () => {
+  test('encrypted groups only accept sealed topics and descriptions, and keep them intact', async () => {
+    const room = await makeRoom();
+    const sealed = 'enc:v1:' + 'QUJD'.repeat(300); // longer than the old plaintext limits, must not be cut
+    expect((await call('PUT', `/api/rooms/${room._id}/group-info`, owner, { groupDescription: 'plain text' })).status).toBe(400);
+    expect((await call('PUT', `/api/rooms/${room._id}/settings`, owner, { topic: 'plain topic' })).status).toBe(400);
+
+    expect((await call('PUT', `/api/rooms/${room._id}/group-info`, owner, { groupDescription: sealed })).status).toBe(200);
+    expect((await call('PUT', `/api/rooms/${room._id}/settings`, owner, { topic: sealed })).status).toBe(200);
+    const stored: any = await Room.findById(room._id);
+    expect(stored.groupDescription).toBe(sealed);
+    expect(stored.topic).toBe(sealed);
+
+    expect((await call('PUT', `/api/rooms/${room._id}/group-info`, owner, { groupDescription: 'enc:v1:' + 'x'.repeat(3000) })).status).toBe(400);
+    // Clearing is always allowed
+    expect((await call('PUT', `/api/rooms/${room._id}/group-info`, owner, { groupDescription: '' })).status).toBe(200);
+  });
+
+  test('a new group cannot be created with a readable description', async () => {
+    const res = await call('POST', '/api/rooms/create-group', owner, { name: `sealed-${Date.now()}`, groupDescription: 'about hiking' });
+    expect(res.status).toBe(400);
+  });
+
+  test('the invite preview never shows a sealed description', async () => {
+    const room = await makeRoom();
+    await call('PUT', `/api/rooms/${room._id}/group-info`, owner, { groupDescription: 'enc:v1:c2VjcmV0' });
+    const link = await call('POST', `/api/rooms/${room._id}/invite-code`, owner, {});
+    const preview = await call('GET', `/api/rooms/invite/${link.body.inviteCode}`, member);
+    expect(preview.status).toBe(200);
+    expect(preview.body.groupDescription).toBe('');
   });
 });

@@ -1,3 +1,4 @@
+import { readableRoomText, roomTextError } from './encryption';
 import {
   NEW_ROOM_PERMISSIONS,
   isAdminRole,
@@ -40,7 +41,8 @@ router.get('/invite/:inviteCode', async (req, res) => {
       id: room._id.toString(),
       name: room.name,
       groupIcon: room.groupIcon,
-      groupDescription: room.groupDescription,
+      // A sealed description means nothing before you have the key, so it is not previewed.
+      groupDescription: readableRoomText(room.groupDescription),
       membersCount: room.members.length,
       requiresApproval: inviteRequiresApproval(room),
     });
@@ -419,7 +421,16 @@ router.put('/:roomId/settings', async (req, res) => {
       room.name = name.trim();
     }
 
-    if (topic !== undefined) room.topic = typeof topic === 'string' ? topic.trim().substring(0, 250) : '';
+    if (topic !== undefined) {
+      if (room.type === 'private' && !room.isDM) {
+        // Encrypted groups store the topic sealed; trimming or cutting it would corrupt it.
+        const topicError = roomTextError(room, topic, 'topic');
+        if (topicError) return res.status(400).json({ error: topicError });
+        room.topic = topic;
+      } else {
+        room.topic = typeof topic === 'string' ? topic.trim().substring(0, 250) : '';
+      }
+    }
     if (category !== undefined) room.category = typeof category === 'string' ? category.trim().substring(0, 50) : 'General';
     if (slowMode !== undefined) room.slowMode = Math.max(0, parseInt(slowMode, 10) || 0);
 
@@ -533,6 +544,11 @@ router.put('/:roomId/disappearing-timer', async (req, res) => {
 router.post('/create-group', async (req, res) => {
   try {
     const { name, participantIds = [], groupIcon = '', groupDescription = '' } = req.body || {};
+    // New groups are encrypted and have no key yet, so a description is added afterwards
+    // (sealed) with PUT /:roomId/group-info.
+    if (typeof groupDescription === 'string' && groupDescription.trim()) {
+      return res.status(400).json({ error: 'description must be encrypted: set it after the group is created' });
+    }
     if (typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'Group name is required' });
     }
@@ -576,7 +592,7 @@ router.post('/create-group', async (req, res) => {
       type: 'private',
       isDM: false,
       groupIcon: groupIcon || '',
-      groupDescription: groupDescription || '',
+      groupDescription: '',
       permissions: NEW_ROOM_PERMISSIONS,
       members: uniqueMembers.map((uid) => ({
         user: uid,
@@ -615,7 +631,15 @@ router.put('/:roomId/group-info', async (req, res) => {
       }
       room.groupIcon = groupIcon;
     }
-    if (groupDescription !== undefined) room.groupDescription = String(groupDescription).slice(0, 500);
+    if (groupDescription !== undefined) {
+      if (room.type === 'private') {
+        const descriptionError = roomTextError(room, groupDescription, 'description');
+        if (descriptionError) return res.status(400).json({ error: descriptionError });
+        room.groupDescription = groupDescription;
+      } else {
+        room.groupDescription = String(groupDescription).slice(0, 500);
+      }
+    }
 
     await room.save();
 
