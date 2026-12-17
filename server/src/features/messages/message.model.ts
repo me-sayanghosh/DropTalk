@@ -48,6 +48,8 @@ const messageSchema = new mongoose.Schema(
       },
     ],
     expiresAt: { type: Date, default: null },
+    // TTL backstop: the sweeper deletes expired messages (and their files) first.
+    deleteAfter: { type: Date, default: null },
     isVoiceNote: { type: Boolean, default: false },
     voiceDuration: { type: Number, default: 0 },
     voiceWaveform: [{ type: Number }],
@@ -69,7 +71,13 @@ messageSchema.index(
   { room: 1, sender: 1, clientMsgId: 1 },
   { unique: true, partialFilterExpression: { clientMsgId: { $type: 'string' } } }
 );
-messageSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+messageSchema.index({ expiresAt: 1, deleteAfter: 1 });
+messageSchema.index({ deleteAfter: 1 }, { expireAfterSeconds: 0 });
+messageSchema.pre('save', function () {
+  if (this.expiresAt && !this.deleteAfter) {
+    this.deleteAfter = new Date(this.expiresAt.getTime() + 60 * 60 * 1000);
+  }
+});
 
 messageSchema.methods.toClient = function () {
   const isPopulated = this.sender && typeof this.sender === 'object' && this.sender._id;

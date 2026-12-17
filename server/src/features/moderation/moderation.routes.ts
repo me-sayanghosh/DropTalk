@@ -5,6 +5,7 @@ import { requireRole, requireAtLeastRole } from '../../shared/middleware/roles';
 import { Message } from '../messages/message.model';
 import { User } from '../auth/user.model';
 import { getIO, kickUserFromRoomSockets, toPublicSocketUser } from '../../shared/socket/index';
+import { attachmentUrls, purgeUploadsInBackground } from '../upload/uploadCleanup';
 import { cacheService } from '../../shared/cache/cache.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 import { announceKeyRotationNeeded, bumpKeyEpoch, currentKeyEpoch } from '../keys/keyRotation';
@@ -174,6 +175,7 @@ router.delete('/:roomId/messages/:messageId', requireAtLeastRole('member'), asyn
       return res.status(403).json({ error: 'no permission to delete this message' });
     }
 
+    const removedUrls = attachmentUrls(message.attachments);
     message.deleted = true;
     message.deletedBy = new mongoose.Types.ObjectId(req.user.id);
     message.text = '';
@@ -184,6 +186,7 @@ router.delete('/:roomId/messages/:messageId', requireAtLeastRole('member'), asyn
     message.voiceDuration = 0;
     message.voiceWaveform = [];
     await message.save();
+    purgeUploadsInBackground(removedUrls);
 
     cacheService.delete(`msgs:${roomId}:*`);
     getIO()?.to(roomId).emit('message:deleted', { roomId, messageId });

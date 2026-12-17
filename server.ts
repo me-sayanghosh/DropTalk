@@ -10,6 +10,7 @@ import { connectDB, closeDB } from './server/src/shared/config/db';
 import { createApp } from './server/src/createApp';
 import { attachSocket } from './server/src/shared/socket/index';
 import { reconcilePresence } from './server/src/features/presence/presence.service';
+import { startMessageSweeper } from './server/src/features/upload/uploadCleanup';
 
 dns.setServers(['1.1.1.1', '8.8.8.8']);
 
@@ -102,6 +103,7 @@ server.on('error', (err: NodeJS.ErrnoException) => {
 });
 
 let reconcileTimer: NodeJS.Timeout | null = null;
+let stopSweeper: (() => void) | null = null;
 let shuttingDown = false;
 
 server.listen(PORT, () => {
@@ -109,6 +111,7 @@ server.listen(PORT, () => {
   reconcileTimer = setInterval(() => {
     reconcilePresence().catch((err) => console.error('[reconcile] error:', err.message));
   }, 90000);
+  stopSweeper = startMessageSweeper();
 });
 
 const gracefulShutdown = async (signal: string) => {
@@ -120,6 +123,8 @@ const gracefulShutdown = async (signal: string) => {
     clearInterval(reconcileTimer);
     reconcileTimer = null;
   }
+  stopSweeper?.();
+  stopSweeper = null;
 
   const forceTimer = setTimeout(() => {
     console.error('[server] forced shutdown after timeout');

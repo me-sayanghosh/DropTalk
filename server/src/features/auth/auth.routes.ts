@@ -823,8 +823,13 @@ router.delete('/delete-account', requireAuth, async (req, res) => {
     const dmRooms = await Room.find({ isDM: true, 'members.user': userObjectId }).select('_id').lean();
     const dmRoomIds = dmRooms.map((r) => r._id);
     if (dmRoomIds.length > 0) {
+      const withFiles = await Message.find({ room: { $in: dmRoomIds }, 'attachments.0': { $exists: true } })
+        .select('attachments.url')
+        .lean();
       await Message.deleteMany({ room: { $in: dmRoomIds } });
       await Room.deleteMany({ _id: { $in: dmRoomIds } });
+      const { attachmentUrls, purgeUploadsInBackground } = await import('../upload/uploadCleanup');
+      purgeUploadsInBackground(withFiles.flatMap((m) => attachmentUrls(m.attachments)));
     }
 
     // Encrypted rooms the user belonged to need a fresh key once they are gone.

@@ -9,6 +9,7 @@ import { getIO, kickUserFromRoomSockets } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
 import { describeInvite, generateInviteCode, inviteRequiresApproval, inviteStatus, parseInviteOptions } from './invites';
+import { attachmentUrls, purgeUploadsInBackground } from '../upload/uploadCleanup';
 import { previewForRoom } from '../messages/messageRules';
 import { announceKeyRotationNeeded, bumpKeyEpoch, currentKeyEpoch } from '../keys/keyRotation';
 
@@ -472,8 +473,12 @@ router.delete('/:roomId', async (req, res) => {
       return res.status(403).json({ error: 'only the room owner can delete this channel' });
     }
 
+    const withFiles = await Message.find({ room: room._id, 'attachments.0': { $exists: true } })
+      .select('attachments.url')
+      .lean();
     await Message.deleteMany({ room: room._id });
     await Room.findByIdAndDelete(room._id);
+    purgeUploadsInBackground(withFiles.flatMap((m) => attachmentUrls(m.attachments)));
     cacheService.delete(`msgs:${room._id}:*`);
 
     getIO()?.to(req.params.roomId).emit('room:deleted', { roomId: req.params.roomId });

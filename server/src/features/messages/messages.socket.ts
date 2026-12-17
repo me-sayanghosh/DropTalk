@@ -5,6 +5,7 @@ import { Room } from '../rooms/room.model';
 import { User } from '../auth/user.model';
 import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { removeTyping } from '../presence/presence.service';
+import { attachmentUrls, purgeUploadsInBackground } from '../upload/uploadCleanup';
 import { createNotification } from '../notifications/notifications.service';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
@@ -278,6 +279,7 @@ export function registerMessageHandlers(
       const isMod = member.role === 'owner' || member.role === 'moderator';
       if (!isSender && !isMod) throw new Error('no permission');
 
+      const removedUrls = attachmentUrls(msg.attachments);
       msg.deleted = true;
       msg.deletedBy = new mongoose.Types.ObjectId(socket.user.id);
       msg.text = '';
@@ -288,6 +290,7 @@ export function registerMessageHandlers(
       msg.voiceDuration = 0;
       msg.voiceWaveform = [];
       await msg.save();
+      purgeUploadsInBackground(removedUrls);
 
       cacheService.delete(`msgs:${roomId}:*`);
       io.to(roomId).emit('message:deleted', { roomId, messageId });
