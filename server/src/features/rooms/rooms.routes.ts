@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import { Router, type Response } from 'express';
 import mongoose from 'mongoose';
 import { Room } from './room.model';
@@ -9,6 +8,7 @@ import { Message } from '../messages/message.model';
 import { getIO, kickUserFromRoomSockets } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
+import { describeInvite, generateInviteCode, inviteRequiresApproval, inviteStatus, parseInviteOptions } from './invites';
 import { previewForRoom } from '../messages/messageRules';
 import { announceKeyRotationNeeded, bumpKeyEpoch, currentKeyEpoch } from '../keys/keyRotation';
 
@@ -25,7 +25,7 @@ router.get('/invite/:inviteCode', async (req, res) => {
     }
     const room = await Room.findOne({ inviteCode });
     if (!room) return res.status(404).json({ error: 'invalid or expired invite code' });
-    if (room.expiresAt && room.expiresAt <= new Date()) {
+    if ((room.expiresAt && room.expiresAt <= new Date()) || inviteStatus(room) !== 'ok') {
       return res.status(410).json({ error: 'invalid or expired invite code' });
     }
 
@@ -35,6 +35,7 @@ router.get('/invite/:inviteCode', async (req, res) => {
       groupIcon: room.groupIcon,
       groupDescription: room.groupDescription,
       membersCount: room.members.length,
+      requiresApproval: inviteRequiresApproval(room),
     });
   } catch (err) {
     res.status(500).json({ error: getErrorMessage(err, 'Failed to load invite preview') });
@@ -137,7 +138,7 @@ router.get('/', async (req, res) => {
 
         return {
           ...summary,
-          inviteCode: isMember ? summary.inviteCode : null,
+          ...(isAdminRole(findMember(r, req.user.id)?.role) ? { inviteCode: r.inviteCode || null } : {}),
           membersCount: r.members.length,
           ...(isMember
             ? {
@@ -177,10 +178,7 @@ router.post('/', async (req, res) => {
       if (existing.isDM || (existing.type === 'private' && !isMember)) {
         return res.status(409).json({ error: 'A room with this name already exists' });
       }
-      const summary = existing.toSummary();
-      return res.status(200).json({
-        room: isMember ? summary : { ...summary, inviteCode: null },
-      });
+      return res.status(200).json({ room: existing.toSummary() });
     }
 
     const expiresAt =
@@ -218,9 +216,11 @@ router.get('/:roomId', async (req, res) => {
         error: room.isDM ? 'not a participant of this conversation' : 'not a member of this private room',
       });
     }
-    const client = room.toClient();
+    const client: Record<string, unknown> & ReturnType<typeof room.toClient> = room.toClient();
+    if (isAdminRole(findMember(room, req.user.id)?.role)) {
+      client.inviteCode = room.inviteCode || null;
+    }
     if (!isMember) {
-      client.inviteCode = null;
       client.bannedUsers = [];
       client.pendingRequests = [];
     }
@@ -568,7 +568,6 @@ router.post('/create-group', async (req, res) => {
         joinedAt: new Date(),
         muted: false,
       })),
-      inviteCode: crypto.randomBytes(6).toString('hex'),
     });
 
     res.status(201).json({ room: groupRoom.toClient() });
@@ -642,22 +641,79 @@ router.put('/:roomId/permissions', async (req, res) => {
   }
 });
 
+function requireInviteAdmin(
+  room: { isDM?: boolean | null; members: Array<{ user: { toString(): string }; role: string }> } | null,
+  userId: string,
+  res: Response,
+) {
+  if (!room) {
+    res.status(404).json({ error: 'room not found' });
+    return false;
+  }
+  if (room.isDM) {
+    res.status(400).json({ error: 'direct messages have no invite links' });
+    return false;
+  }
+  if (!isAdminRole(findMember(room, userId)?.role)) {
+    res.status(403).json({ error: 'only admins can manage invite links' });
+    return false;
+  }
+  return true;
+}
+
+// Current link and its settings (admins only). Does not create one.
+router.get('/:roomId/invite-code', async (req, res) => {
+  try {
+    const room = await Room.findById(req.params.roomId);
+    if (!requireInviteAdmin(room, req.user.id, res) || !room) return;
+    res.json({ ...describeInvite(room), status: inviteStatus(room) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+// Create a new link. Any previous link stops working, because a room has one link at a time.
 router.post('/:roomId/invite-code', async (req, res) => {
   try {
     const room = await Room.findById(req.params.roomId);
-    if (!room) return res.status(404).json({ error: 'room not found' });
+    if (!requireInviteAdmin(room, req.user.id, res) || !room) return;
 
-    const member = findMember(room, req.user.id);
-    if (!isAdminRole(member?.role)) {
-      return res.status(403).json({ error: 'only admins can generate invite links' });
+    // Opening the invite dialog used to create a link as a side effect; only do that now
+    // for an explicit request, and hand back an existing, still-valid link unchanged.
+    if (room.inviteCode && !req.body?.regenerate) {
+      return res.json({ ...describeInvite(room), status: inviteStatus(room) });
     }
 
-    if (!room.inviteCode || req.body.regenerate) {
-      room.inviteCode = crypto.randomBytes(6).toString('hex');
-      await room.save();
-    }
+    const parsed = parseInviteOptions(req.body, room.type);
+    if ('error' in parsed) return res.status(400).json({ error: parsed.error });
 
-    res.json({ inviteCode: room.inviteCode });
+    room.inviteCode = generateInviteCode();
+    room.inviteExpiresAt = parsed.options.expiresAt;
+    room.inviteMaxUses = parsed.options.maxUses;
+    room.inviteUses = 0;
+    room.inviteRequiresApproval = parsed.options.requiresApproval;
+    await room.save();
+
+    res.status(201).json({ ...describeInvite(room), status: inviteStatus(room) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+// Turn the link off completely.
+router.delete('/:roomId/invite-code', async (req, res) => {
+  try {
+    const room = await Room.findById(req.params.roomId);
+    if (!requireInviteAdmin(room, req.user.id, res) || !room) return;
+
+    await Room.updateOne(
+      { _id: room._id },
+      {
+        $unset: { inviteCode: '', inviteRequiresApproval: '' },
+        $set: { inviteExpiresAt: null, inviteMaxUses: null, inviteUses: 0 },
+      },
+    );
+    res.json({ ok: true });
   } catch (err) {
     handleError(res, err);
   }
@@ -665,11 +721,15 @@ router.post('/:roomId/invite-code', async (req, res) => {
 
 router.post('/join/:inviteCode', async (req, res) => {
   try {
-    const room = await Room.findOne({ inviteCode: req.params.inviteCode });
+    const inviteCode = String(req.params.inviteCode || '').trim();
+    const room = inviteCode ? await Room.findOne({ inviteCode }) : null;
     if (!room) return res.status(404).json({ error: 'invalid or expired invite code' });
 
     if (room.expiresAt && room.expiresAt <= new Date()) {
       return res.status(410).json({ error: 'this room has expired' });
+    }
+    if (inviteStatus(room) !== 'ok') {
+      return res.status(410).json({ error: 'invalid or expired invite code' });
     }
 
     const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === req.user.id);
@@ -677,6 +737,41 @@ router.post('/join/:inviteCode', async (req, res) => {
 
     if (findMember(room, req.user.id)) {
       return res.json({ room: room.toClient(), alreadyMember: true });
+    }
+
+    const needsApproval = inviteRequiresApproval(room);
+    if (needsApproval && room.pendingRequests.some((r) => r.user.toString() === req.user.id)) {
+      return res.json({ pending: true, room: { id: room._id.toString(), name: room.name } });
+    }
+
+    // Redeeming the link uses it up. Claimed atomically so a single-use link cannot be
+    // spent twice by concurrent requests.
+    const now = new Date();
+    const claimed = await Room.updateOne(
+      {
+        _id: room._id,
+        inviteCode,
+        $and: [
+          { $or: [{ inviteExpiresAt: null }, { inviteExpiresAt: { $gt: now } }] },
+          { $or: [{ inviteMaxUses: null }, { $expr: { $lt: [{ $ifNull: ['$inviteUses', 0] }, '$inviteMaxUses'] } }] },
+        ],
+      },
+      { $inc: { inviteUses: 1 } },
+    );
+    if (claimed.modifiedCount === 0) {
+      return res.status(410).json({ error: 'invalid or expired invite code' });
+    }
+
+    if (needsApproval) {
+      room.pendingRequests.push({ user: req.user.id, requestedAt: new Date() });
+      await room.save();
+
+      getIO()?.to(room._id.toString()).emit('room:new-request', {
+        roomId: room._id.toString(),
+        user: { id: req.user.id, username: req.user.username },
+        requestedAt: new Date(),
+      });
+      return res.json({ pending: true, room: { id: room._id.toString(), name: room.name } });
     }
 
     room.pendingRequests.pull({ user: req.user.id });

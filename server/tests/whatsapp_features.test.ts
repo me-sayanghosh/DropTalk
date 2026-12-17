@@ -193,7 +193,7 @@ describe('WhatsApp Status & Stories API', () => {
 });
 
 describe('WhatsApp Group Management & Permissions', () => {
-  test('POST /api/rooms/create-group creates group with participants and invite code', async () => {
+  test('POST /api/rooms/create-group creates group with participants and no invite link yet', async () => {
     const res = await request('POST', '/api/rooms/create-group', makeToken(userA), {
       name: 'Trip to Mountains',
       participantIds: [userB._id.toString(), userC._id.toString()],
@@ -203,7 +203,8 @@ describe('WhatsApp Group Management & Permissions', () => {
     expect(res.status).toBe(201);
     expect(res.body.room.name).toBe('Trip to Mountains');
     expect(res.body.room.members.length).toBe(3);
-    expect(res.body.room.inviteCode).toBeDefined();
+    // No permanent link is created behind the admin's back
+    expect(res.body.room.inviteCode).toBeUndefined();
 
     // Verify userA is owner
     const ownerMember = res.body.room.members.find((m: any) => m.user === userA._id.toString());
@@ -243,7 +244,11 @@ describe('WhatsApp Group Management & Permissions', () => {
       name: 'Open Community',
       groupDescription: 'Welcome all members',
     });
-    const inviteCode = groupRes.body.room.inviteCode;
+    const linkRes = await request('POST', `/api/rooms/${groupRes.body.room.id}/invite-code`, makeToken(userA), {
+      requiresApproval: false,
+    });
+    expect(linkRes.status).toBe(201);
+    const inviteCode = linkRes.body.inviteCode;
 
     // Preview
     const previewRes = await request('GET', `/api/rooms/invite/${inviteCode}`, makeToken(userC));

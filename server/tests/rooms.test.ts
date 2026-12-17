@@ -212,7 +212,7 @@ describe('Rooms API', () => {
     );
     const pendingList = await request('GET', '/api/rooms', outsiderToken);
     const pendingListed = pendingList.body.rooms.find((r: any) => r.id === privateRoom._id.toString());
-    expect(pendingListed.inviteCode).toBeNull();
+    expect(pendingListed.inviteCode).toBeUndefined();
     expect(pendingListed.lastMessage).toBeNull();
     expect(pendingList.body.pending).toContain(privateRoom._id.toString());
     await Room.updateOne({ _id: privateRoom._id }, { $set: { pendingRequests: [] } });

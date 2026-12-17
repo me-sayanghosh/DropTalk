@@ -48,6 +48,11 @@ const roomSchema = new mongoose.Schema(
     groupDescription: { type: String, default: '', maxlength: 500 },
     onlyAdminsCanMessage: { type: Boolean, default: false },
     inviteCode: { type: String },
+    inviteExpiresAt: { type: Date, default: null },
+    inviteMaxUses: { type: Number, default: null },
+    inviteUses: { type: Number, default: 0 },
+    // undefined = default (approval required for private rooms)
+    inviteRequiresApproval: { type: Boolean, default: undefined },
   },
   { timestamps: true }
 );
@@ -97,7 +102,6 @@ roomSchema.methods.toSummary = function () {
     groupIcon: this.groupIcon || '',
     groupDescription: this.groupDescription || '',
     onlyAdminsCanMessage: !!this.onlyAdminsCanMessage,
-    inviteCode: this.inviteCode || null,
     keyEpoch: this.keyEpoch || 1,
   };
 };
