@@ -18,6 +18,8 @@ interface ContactInfoDrawerProps {
   isBlocked?: boolean;
   onLeaveRoom?: () => void;
   onInviteLinkClick?: () => void;
+  /** Offered for an older DM that is not end-to-end encrypted yet. */
+  onEnableEncryption?: () => Promise<void>;
 }
 
 const MEMBER_PERMISSIONS: Array<{
@@ -46,7 +48,9 @@ export const ContactInfoDrawer: React.FC<ContactInfoDrawerProps> = ({
   isBlocked = false,
   onLeaveRoom,
   onInviteLinkClick,
+  onEnableEncryption,
 }) => {
+  const [enabling, setEnabling] = useState(false);
   const getMemberUserId = (memberUser: unknown): string => {
     if (typeof memberUser === 'string') return memberUser;
     if (memberUser && typeof memberUser === 'object') {
@@ -109,6 +113,44 @@ export const ContactInfoDrawer: React.FC<ContactInfoDrawerProps> = ({
               : (partner?.customStatus?.text || 'Hey there! I am using DropTalk.')}
           </div>
         </div>
+
+        {/* Encryption status for DMs */}
+        {!isGroup && room?.isDM && (
+          <div className="p-3 bg-[var(--wa-panel-header)] rounded-lg">
+            <div className="flex items-center gap-1.5 font-semibold text-sm text-[var(--wa-text-primary)] mb-1">
+              <Lock size={15} /> Encryption
+            </div>
+            {room.dmEncrypted ? (
+              <p className="text-xs text-[var(--wa-text-secondary)]">
+                Messages in this chat are end-to-end encrypted.
+                {room.dmEncryptedAt ? ' Messages from before encryption was turned on are not.' : ''}
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-[var(--wa-text-secondary)] mb-2">
+                  This is an older chat, so its messages are not end-to-end encrypted. You can turn encryption on for new messages.
+                  Earlier messages stay readable by the server, and encryption cannot be turned off again.
+                </p>
+                {onEnableEncryption && (
+                  <button
+                    disabled={enabling}
+                    onClick={async () => {
+                      setEnabling(true);
+                      try {
+                        await onEnableEncryption();
+                      } finally {
+                        setEnabling(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-md text-xs font-semibold bg-[var(--wa-green-primary)] text-white disabled:opacity-60"
+                  >
+                    {enabling ? 'Turning on…' : 'Turn on encryption'}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
 
         {/* Disappearing Messages Setting */}
         {onUpdateDisappearingTimer && (

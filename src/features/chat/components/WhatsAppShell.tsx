@@ -65,6 +65,8 @@ interface WhatsAppShellProps {
   onDeleteMessage: (messageId: string) => void;
   onDeleteForMe: (messageId: string) => void;
   onReact: (messageId: string, emoji: string) => void;
+  /** Switch an older plain DM to end-to-end encryption. */
+  onEncryptDM?: (dm: Room) => Promise<void>;
   onStartCall: (toUserId: string | null, roomId: string, isVideo: boolean) => void;
   activeRoomCall?: { roomId: string; isVideo: boolean; participantCount: number } | null;
   onJoinRoomCall?: (roomId: string) => void;
@@ -92,6 +94,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
   onDeleteMessage,
   onDeleteForMe,
   onReact,
+  onEncryptDM,
   onStartCall,
   activeRoomCall,
   onJoinRoomCall,
@@ -552,7 +555,17 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
             className="h-full shrink-0"
           >
             <ContactInfoDrawer
-              room={effectiveActiveRoom || effectiveActiveDM?.room || effectiveActiveDM}
+              room={
+                effectiveActiveRoom ||
+                (effectiveActiveDM
+                  ? ({
+                      ...(effectiveActiveDM.room || effectiveActiveDM),
+                      isDM: true,
+                      dmEncrypted: effectiveActiveDM.dmEncrypted,
+                      dmEncryptedAt: effectiveActiveDM.dmEncryptedAt,
+                    } as Room)
+                  : undefined)
+              }
               partner={currentPartner}
               currentUserId={myId}
               onClose={() => setShowRightDrawer(false)}
@@ -582,6 +595,18 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                 }
               }}
               onInviteLinkClick={() => setShowInviteModal(true)}
+              onEnableEncryption={
+                activeDM && !activeDM.dmEncrypted && onEncryptDM
+                  ? async () => {
+                      try {
+                        await onEncryptDM(activeDM as Room);
+                        showToast('This chat is now end-to-end encrypted. Earlier messages stay as they were.', 'success');
+                      } catch (err: unknown) {
+                        showToast(getErrorText(err, 'Could not turn on encryption'), 'error');
+                      }
+                    }
+                  : undefined
+              }
               onChangePermission={async (key, level) => {
                 if (!effectiveActiveRoom?.id) return;
                 const roomId = effectiveActiveRoom.id;

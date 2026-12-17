@@ -86,6 +86,8 @@ export interface Room {
   dmInitiator?: string;
   /** True for DMs created with a room key; older DMs hold plaintext. */
   dmEncrypted?: boolean;
+  /** Set when an older plain DM was upgraded: messages before this time are plaintext. */
+  dmEncryptedAt?: string | null;
   topic?: string;
   category?: string;
   slowMode?: number;

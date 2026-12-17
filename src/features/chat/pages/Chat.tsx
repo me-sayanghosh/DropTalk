@@ -70,7 +70,7 @@ export default function Chat() {
 
   const {
     conversations, currentDM, setCurrentDM, dmMessages, loading: dmLoading,
-    pendingCount, openDM, sendDMRequest, sendDMMessage, acceptDM, removeDM, fetchConversations,
+    pendingCount, openDM, sendDMRequest, sendDMMessage, upgradeDM, acceptDM, removeDM, fetchConversations,
   } = useDM();
 
   const {
@@ -432,6 +432,7 @@ export default function Chat() {
           onDeleteMessage={deleteMessage}
           onDeleteForMe={deleteForMe}
           onReact={handleReact}
+          onEncryptDM={upgradeDM}
           onStartCall={(toUserId, roomId, isVideo) => {
             handleStartCall(toUserId, roomId, isVideo);
           }}

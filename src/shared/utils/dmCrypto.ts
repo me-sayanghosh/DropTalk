@@ -101,26 +101,71 @@ export async function encryptDmText(roomId: string, text: string): Promise<strin
   return encryptText(key, text);
 }
 
-async function safeDecrypt(roomId: string, value: string): Promise<string> {
+/**
+ * A conversation upgraded from plaintext keeps its old messages as they were. They are
+ * recognised by being older than the upgrade; a short grace period after it covers a
+ * message that was sent just as the switch happened.
+ */
+const plainHistoryUntil: Record<string, number> = {};
+const UPGRADE_GRACE_MS = 10_000;
+
+export function noteDmUpgrade(roomId: string, upgradedAt?: string | null): void {
+  const at = upgradedAt ? Date.parse(upgradedAt) : NaN;
+  if (!Number.isNaN(at)) plainHistoryUntil[roomId] = at;
+}
+
+function isPlainHistory(roomId: string, message: Message, grace = 0): boolean {
+  const until = plainHistoryUntil[roomId];
+  const created = message.createdAt ? Date.parse(message.createdAt) : NaN;
+  return Boolean(until) && !Number.isNaN(created) && created < until + grace;
+}
+
+async function safeDecrypt(roomId: string, value: string, keepRawOnFailure = false): Promise<string> {
   try {
     return await decryptRoomText(roomId, value);
   } catch {
-    return '[decryption failed]';
+    return keepRawOnFailure ? value : '[decryption failed]';
   }
+}
+
+/**
+ * Switches an older plain conversation to end-to-end encryption: makes a room key, wraps
+ * it for both people and tells the server. Refuses if the other person has no key yet or
+ * their key changed since it was last seen.
+ */
+export async function upgradeDmToEncrypted(room: Pick<Room, 'id' | 'partner'>): Promise<Room> {
+  const partnerId = room.partner?.id;
+  if (!partnerId) throw new Error('Could not find the other person in this chat.');
+  const prepared = await prepareEncryptedDM(partnerId);
+  if (!prepared) {
+    throw new Error("They haven't set up encryption yet. Ask them to open DropTalk once, then try again.");
+  }
+  if (prepared.partnerKeyChanged) {
+    throw new Error('Their encryption key changed. Verify their safety number before turning encryption on.');
+  }
+  const res = await api.post<{ room: Room }>(`/dm/${room.id}/encrypt`, {
+    encryption: { selfKey: prepared.selfKey, partnerKey: prepared.partnerKey },
+  });
+  storeRoomKey(room.id, prepared.aesKey, 1);
+  noteDmUpgrade(room.id, res.data.room?.dmEncryptedAt);
+  return res.data.room;
 }
 
 /** Decrypts the text of a DM message (and of the message it replies to). */
 export async function decryptDmMessage(roomId: string, message: Message): Promise<Message> {
   if (message.deleted) return message;
+  if (isPlainHistory(roomId, message)) return message;
   if (!getRoomKey(roomId)) {
     return message.text ? { ...message, text: '🔒 Waiting for the encryption key…' } : message;
   }
   let next: Message = { ...message };
-  if (message.text) next.text = await safeDecrypt(roomId, message.text);
+  if (message.text) next.text = await safeDecrypt(roomId, message.text, isPlainHistory(roomId, message, UPGRADE_GRACE_MS));
   if (message.extras) next = applyExtras(next, await openExtras(roomId, message.extras));
   const reply = (message as { replyToData?: { text?: string } | null }).replyToData;
   if (reply?.text) {
-    (next as { replyToData?: unknown }).replyToData = { ...reply, text: await safeDecrypt(roomId, reply.text) };
+    // A reply may quote a message from the plain history of an upgraded chat.
+    const keepRaw = Boolean(plainHistoryUntil[roomId]);
+    (next as { replyToData?: unknown }).replyToData = { ...reply, text: await safeDecrypt(roomId, reply.text, keepRaw) };
   }
   return next;
 }

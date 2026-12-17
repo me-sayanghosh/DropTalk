@@ -15,8 +15,10 @@ import {
   encryptDmText,
   ensureDmKey,
   isEncryptedDM,
+  noteDmUpgrade,
   publishOwnIdentityKey,
   startDM,
+  upgradeDmToEncrypted,
 } from '../../../shared/utils/dmCrypto';
 
 function getId(item: { id?: string; _id?: string } | null | undefined): string {
@@ -62,6 +64,7 @@ export default function useDM() {
     try {
       const { data } = await api.get('/dm/conversations');
       const convos: Room[] = data.conversations || [];
+      convos.forEach((c) => noteDmUpgrade(getId(c), c.dmEncryptedAt));
       setConversations(convos);
       cacheManager.setConversationsCache(convos);
 
@@ -274,6 +277,19 @@ export default function useDM() {
     [currentDM, user]
   );
 
+  const upgradeDM = useCallback(
+    async (room: Room) => {
+      const upgraded = await upgradeDmToEncrypted({ id: getId(room), partner: room.partner });
+      const patch = { dmEncrypted: true, dmEncryptedAt: upgraded?.dmEncryptedAt || null };
+      conversationsRef.current = conversationsRef.current.map((c) => (getId(c) === getId(room) ? { ...c, ...patch } : c));
+      setConversations(conversationsRef.current);
+      setCurrentDM((prev) => (prev && getId(prev) === getId(room) ? { ...prev, ...patch } : prev));
+      // Reload so the old messages and new ones are shown correctly, and nothing readable is cached.
+      await fetchDMMessages(getId(room), true);
+    },
+    [fetchDMMessages]
+  );
+
   const acceptDM = useCallback(async (roomId: string) => {
     const roomIdStr = roomId.toString();
     const prevConvo = conversationsRef.current.find((c) => getId(c) === roomIdStr);
@@ -413,6 +429,19 @@ export default function useDM() {
       }
     }
 
+    async function onDMEncrypted({ roomId, room }: { roomId: string; room?: Partial<Room> }) {
+      const roomIdStr = roomId?.toString();
+      noteDmUpgrade(roomIdStr, room?.dmEncryptedAt);
+      const patch = { dmEncrypted: true, dmEncryptedAt: room?.dmEncryptedAt || null };
+      // Newly arriving messages are encrypted from now on, so update the list at once.
+      conversationsRef.current = conversationsRef.current.map((c) => (getId(c) === roomIdStr ? { ...c, ...patch } : c));
+      setConversations(conversationsRef.current);
+      if (activeDmId === roomIdStr) {
+        setCurrentDM((prev) => (prev ? { ...prev, ...patch } : prev));
+        await ensureDmKey(roomIdStr);
+      }
+    }
+
     function onDMRemoved({ roomId }: { roomId: string }) {
       const roomIdStr = roomId?.toString();
       setConversations((prev) => prev.filter((c) => getId(c) !== roomIdStr));
@@ -486,6 +515,7 @@ export default function useDM() {
     socket.on('dm:new-request', onDMNewRequest);
     socket.on('dm:accepted', onDMAccepted);
     socket.on('dm:removed', onDMRemoved);
+    socket.on('dm:encrypted', onDMEncrypted);
 
     return () => {
       socket.off('message:new', onMessageNew);
@@ -498,6 +528,7 @@ export default function useDM() {
       socket.off('dm:new-request', onDMNewRequest);
       socket.off('dm:accepted', onDMAccepted);
       socket.off('dm:removed', onDMRemoved);
+      socket.off('dm:encrypted', onDMEncrypted);
     };
   }, [activeSocket, currentDM, user?.id, fetchConversations]);
 
@@ -565,6 +596,7 @@ export default function useDM() {
     openDM,
     sendDMRequest,
     sendDMMessage,
+    upgradeDM,
     acceptDM,
     removeDM,
     fetchConversations,
