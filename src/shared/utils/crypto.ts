@@ -106,6 +106,9 @@ export async function generateRoomKey(): Promise<CryptoKey> {
  * reveals a rough size class. Data from before this existed has no frame and is
  * recognised by the frame not checking out.
  */
+/** The server can't see how long an encrypted message is, so the client holds the same limit. */
+export const MAX_TYPED_MESSAGE_LENGTH = 4000;
+
 const FRAME_MARKER = 0x01;
 const FRAME_HEADER = 5;
 const MIN_TEXT_FRAME = 64;

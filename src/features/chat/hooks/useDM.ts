@@ -7,6 +7,7 @@ import { onSocketChange } from '../../../shared/utils/socket';
 import { cacheManager } from '../../../shared/utils/cacheManager';
 import { Room, Message, Attachment, Reaction } from '../../../types';
 import { toWireAttachment } from '../../../shared/utils/attachmentCrypto';
+import { MAX_TYPED_MESSAGE_LENGTH } from '../../../shared/utils/crypto';
 import { hasExtras, sealExtras, type MessageExtras } from '../../../shared/utils/sealedExtras';
 import {
   decryptDmMessage,
@@ -209,6 +210,7 @@ export default function useDM() {
         if (encrypted) {
           // Never fall back to plaintext in an encrypted conversation.
           if (!(await ensureDmKey(roomIdStr))) throw new Error('encryption key not available');
+          if (wireText.length > MAX_TYPED_MESSAGE_LENGTH) throw new Error('message too long');
           const extras: MessageExtras = {
             location,
             ...(isVoiceNote

@@ -19,6 +19,7 @@ import {
   encryptRoomKey,
   decryptRoomKey,
   generateRoomKey,
+  MAX_TYPED_MESSAGE_LENGTH,
   encryptText,
   decryptRoomText,
   storeRoomKey,
@@ -1064,6 +1065,10 @@ export default function useChat() {
   ) {
     if (!currentRoom) return;
     let textToSend = text || '';
+    if (textToSend.length > MAX_TYPED_MESSAGE_LENGTH) {
+      setToast(`Message is too long (${MAX_TYPED_MESSAGE_LENGTH} characters at most).`);
+      return;
+    }
     // Read before encryption: the server can't see @names in ciphertext.
     const mentionIds =
       currentRoom.type === 'private'
