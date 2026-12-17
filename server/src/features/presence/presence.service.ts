@@ -77,14 +77,28 @@ export async function decrementPresence(userId: string, socketId?: string) {
   return count;
 }
 
+/**
+ * SCAN with MATCH only filters the page it visits, so a single call can return
+ * zero keys even though matching keys exist further along the keyspace. Walk the
+ * whole cursor (stopping early on a hit) or online users get marked offline.
+ */
+async function userHasLiveHeartbeat(userId: string): Promise<boolean> {
+  let cursor = '0';
+  do {
+    const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', `presence:heartbeat:${userId}:*`, 'COUNT', 200);
+    if (Array.isArray(keys) && keys.length > 0) return true;
+    cursor = String(nextCursor);
+  } while (cursor !== '0');
+  return false;
+}
+
 export async function reconcilePresence() {
   const onlineIds = await redis.smembers(ONLINE_SET);
   if (!onlineIds || onlineIds.length === 0) return;
 
   for (const userId of onlineIds) {
     const connCount = await redis.get(`${CONN_COUNT_KEY}:${userId}`);
-    const [, hbKeys] = await redis.scan(0, 'MATCH', `presence:heartbeat:${userId}:*`, 'COUNT', 20);
-    const hasLiveHeartbeat = Array.isArray(hbKeys) && hbKeys.length > 0;
+    const hasLiveHeartbeat = await userHasLiveHeartbeat(userId);
 
     if (!connCount || parseInt(connCount, 10) <= 0 || !hasLiveHeartbeat) {
       const data = await getPresence(userId);

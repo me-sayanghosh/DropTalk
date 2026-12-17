@@ -175,6 +175,14 @@ export function registerPresenceHandlers(
         (currentUser?.privacySettings?.blockedUsers || []).map((id) => id.toString()),
       );
 
+      const otherIds = Object.keys(map).filter((id) => id !== socket.user.id && !currentBlockedSet.has(id));
+      const otherUsers = otherIds.length
+        ? await User.find({ _id: { $in: otherIds } })
+            .select('username privacySettings')
+            .lean<Array<LeanPrivacyUser & { _id: { toString(): string } }>>()
+        : [];
+      const otherUserMap = new Map(otherUsers.map((u) => [u._id.toString(), u]));
+
       for (const [userId, pres] of Object.entries(map)) {
         if (userId === socket.user.id) {
           enriched[userId] = { ...pres, username: socket.user.username };
@@ -182,9 +190,7 @@ export function registerPresenceHandlers(
         }
         if (currentBlockedSet.has(userId)) continue;
 
-        const user = await User.findById(userId)
-          .select('username privacySettings')
-          .lean<LeanPrivacyUser | null>();
+        const user = otherUserMap.get(userId);
         if (!user) continue;
 
         const hasBlockedCurrent = (user.privacySettings?.blockedUsers || []).some(
