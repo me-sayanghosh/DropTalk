@@ -291,6 +291,23 @@ router.post('/google-direct', async (req, res) => {
       return res.status(400).json({ error: 'Google accessToken is required' });
     }
 
+    if (!process.env.GOOGLE_CLIENT_ID) {
+      return res.status(503).json({ error: 'Google OAuth is not configured on the server' });
+    }
+
+    // An access token minted for ANY Google client would otherwise be accepted
+    // (token substitution). Make sure it was issued to this application.
+    const tokenInfoRes = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
+    );
+    if (!tokenInfoRes.ok) {
+      return res.status(401).json({ error: 'Invalid or expired Google access token' });
+    }
+    const tokenInfo = (await tokenInfoRes.json()) as { aud?: string; azp?: string };
+    if (tokenInfo.aud !== process.env.GOOGLE_CLIENT_ID && tokenInfo.azp !== process.env.GOOGLE_CLIENT_ID) {
+      return res.status(401).json({ error: 'Google access token was not issued for this application' });
+    }
+
     const googleRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
