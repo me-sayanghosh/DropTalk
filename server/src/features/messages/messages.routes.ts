@@ -801,18 +801,46 @@ export async function backfillMessages(
         })
           .sort({ _id: 1 })
           .limit(100)
+          .populate<{ sender: PopulatedSender | null }>('sender', 'username profileImage')
           .lean();
 
         const filtered = messages.filter(
           (m) => !(m.deletedFor || []).some((id) => id.toString() === userId),
         );
 
-        results[r.roomId] = filtered.map((m) => ({
+        results[r.roomId] = filtered.map((m) => {
+          const senderDoc = m.sender as PopulatedSender | mongoose.Types.ObjectId | null;
+          const populatedSender =
+            senderDoc && typeof senderDoc === 'object' && 'username' in senderDoc ? (senderDoc as PopulatedSender) : null;
+          const senderId = populatedSender?._id ? String(populatedSender._id) : String(senderDoc ?? '');
+          return {
           id: m._id.toString(),
           roomId: m.room.toString(),
-          senderId: m.sender.toString(),
+          senderId,
+          sender: populatedSender
+            ? {
+                id: senderId,
+                username: populatedSender.username || 'User',
+                profileImage: populatedSender.profileImage || '',
+              }
+            : undefined,
+          senderUsername: populatedSender?.username || null,
           clientMsgId: m.clientMsgId || null,
           text: m.text,
+          // Without these, backfilled media/voice/location messages rendered as empty bubbles.
+          attachments: m.attachments || [],
+          caption: m.caption || '',
+          edited: !!m.edited,
+          editedAt: m.editedAt || null,
+          isVoiceNote: !!m.isVoiceNote,
+          voiceDuration: m.voiceDuration || 0,
+          voiceWaveform: m.voiceWaveform || [],
+          isForwarded: !!m.isForwarded,
+          forwardedCount: m.forwardedCount || 0,
+          forwardedFrom: m.forwardedFrom || null,
+          location: m.location?.latitude != null ? m.location : null,
+          mentions: (m.mentions || []).map((id) => id.toString()),
+          deliveryStatus: m.deliveryStatus || 'sent',
           parentMessage: m.parentMessage ? m.parentMessage.toString() : null,
           replyTo: m.replyTo ? m.replyTo.toString() : null,
           deletedFor: (m.deletedFor || []).map((id) => id.toString()),
@@ -823,7 +851,8 @@ export async function backfillMessages(
             users: rx.users.map((u) => u.toString()),
           })),
           createdAt: m.createdAt,
-        }));
+          };
+        });
       } catch {
         results[r.roomId] = [];
       }
