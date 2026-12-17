@@ -8,7 +8,7 @@ import { getIO } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { createNotification } from '../notifications/notifications.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
-import { MAX_MESSAGE_LENGTH } from '../messages/messageRules';
+import { MAX_MESSAGE_LENGTH, sanitizeAttachments } from '../messages/messageRules';
 
 const router = Router();
 router.use(requireAuth);
@@ -79,6 +79,10 @@ router.post('/send', async (req, res) => {
     if (trimmedText.length > MAX_MESSAGE_LENGTH) {
       return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
+    const safeAttachments = sanitizeAttachments(attachments);
+    if (!safeAttachments) {
+      return res.status(400).json({ error: 'invalid attachments' });
+    }
     if (!mongoose.Types.ObjectId.isValid(String(toUserId))) {
       return res.status(400).json({ error: 'Invalid recipient userId' });
     }
@@ -141,7 +145,7 @@ router.post('/send', async (req, res) => {
       room: room._id,
       sender: fromUserId,
       text: trimmedText,
-      attachments: Array.isArray(attachments) ? attachments : [],
+      attachments: safeAttachments,
       expiresAt,
     });
     cacheService.delete(`msgs:${room._id.toString()}:*`);
@@ -410,6 +414,10 @@ router.post('/:roomId/messages', async (req, res) => {
     if (trimmedText.length > MAX_MESSAGE_LENGTH) {
       return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
+    const safeAttachments = sanitizeAttachments(attachments);
+    if (!safeAttachments) {
+      return res.status(400).json({ error: 'invalid attachments' });
+    }
 
     const room = await Room.findOne({
       _id: roomId,
@@ -465,7 +473,7 @@ router.post('/:roomId/messages', async (req, res) => {
       room: roomId,
       sender: userId,
       text: trimmedText,
-      attachments: Array.isArray(attachments) ? attachments : [],
+      attachments: safeAttachments,
       clientMsgId: clientMsgId || null,
       replyTo: validReplyTo,
       deliveryStatus: 'sent',

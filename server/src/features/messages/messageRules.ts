@@ -56,3 +56,46 @@ export async function getDMBlockError(senderId: string, partnerId: string): Prom
   }
   return null;
 }
+
+export interface SanitizedAttachment {
+  url: string;
+  filename: string;
+  fileType: 'image' | 'video' | 'audio' | 'document';
+  mimeType: string;
+  size: number;
+}
+
+const MAX_ATTACHMENTS_PER_MESSAGE = 10;
+const ATTACHMENT_URL_REGEX = /^\/uploads\/[A-Za-z0-9._-]+$/;
+const ATTACHMENT_FILE_TYPES = ['image', 'video', 'audio', 'document'] as const;
+
+/**
+ * Attachments must reference files served from our own /uploads directory.
+ * Accepting arbitrary URLs let senders embed third-party tracking resources
+ * (leaking recipients' IPs) and oversized/ill-shaped payloads straight into
+ * Mongo. Returns null when the payload is invalid.
+ */
+export function sanitizeAttachments(raw: unknown): SanitizedAttachment[] | null {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) return null;
+  if (raw.length > MAX_ATTACHMENTS_PER_MESSAGE) return null;
+
+  const cleaned: SanitizedAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') return null;
+    const a = item as Record<string, unknown>;
+    if (typeof a.url !== 'string' || !ATTACHMENT_URL_REGEX.test(a.url)) return null;
+    const filename = typeof a.filename === 'string' && a.filename.trim() ? a.filename.trim().slice(0, 255) : a.url.split('/').pop() || 'file';
+    const fileType = ATTACHMENT_FILE_TYPES.includes(a.fileType as (typeof ATTACHMENT_FILE_TYPES)[number])
+      ? (a.fileType as SanitizedAttachment['fileType'])
+      : 'document';
+    cleaned.push({
+      url: a.url,
+      filename,
+      fileType,
+      mimeType: typeof a.mimeType === 'string' ? a.mimeType.slice(0, 100) : '',
+      size: typeof a.size === 'number' && Number.isFinite(a.size) && a.size >= 0 ? a.size : 0,
+    });
+  }
+  return cleaned;
+}

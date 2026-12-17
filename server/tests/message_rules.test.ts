@@ -10,7 +10,7 @@ import { User } from '../src/features/auth/user.model';
 import { Room } from '../src/features/rooms/room.model';
 import messagesRoutes from '../src/features/messages/messages.routes';
 import threadRoutes from '../src/features/messages/threads.routes';
-import { consumeSlowMode, clearSlowModeState } from '../src/features/messages/messageRules';
+import { consumeSlowMode, clearSlowModeState, sanitizeAttachments } from '../src/features/messages/messageRules';
 import { JWT_SECRET } from '../src/shared/utils/constants';
 
 let server: http.Server;
@@ -129,5 +129,21 @@ describe('message validation and posting rules', () => {
       emoji: '👍',
     });
     expect(res.status).toBe(400);
+  });
+});
+
+describe('sanitizeAttachments', () => {
+  test('accepts uploads-relative urls and normalises fields', () => {
+    const out = sanitizeAttachments([{ url: '/uploads/abc-123.png', filename: 'pic.png', fileType: 'image', size: 10 }]);
+    expect(out).toEqual([{ url: '/uploads/abc-123.png', filename: 'pic.png', fileType: 'image', mimeType: '', size: 10 }]);
+    expect(sanitizeAttachments(undefined)).toEqual([]);
+  });
+
+  test('rejects external, traversal and malformed attachments', () => {
+    expect(sanitizeAttachments([{ url: 'https://evil.example/track.gif', filename: 'x' }])).toBeNull();
+    expect(sanitizeAttachments([{ url: '/uploads/../secret', filename: 'x' }])).toBeNull();
+    expect(sanitizeAttachments([{ url: 'javascript:alert(1)', filename: 'x' }])).toBeNull();
+    expect(sanitizeAttachments('nope')).toBeNull();
+    expect(sanitizeAttachments(Array.from({ length: 11 }, () => ({ url: '/uploads/a.png' })))).toBeNull();
   });
 });

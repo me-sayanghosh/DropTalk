@@ -10,7 +10,7 @@ import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { createNotification } from '../notifications/notifications.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 import { parseMentions, resolveMentionIds } from './mentions';
-import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode } from './messageRules';
+import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, sanitizeAttachments } from './messageRules';
 
 const router = Router();
 
@@ -208,6 +208,10 @@ router.post('/:roomId/messages', async (req, res) => {
     if (trimmedText.length > MAX_MESSAGE_LENGTH) {
       return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
+    const safeAttachments = sanitizeAttachments(attachments);
+    if (!safeAttachments) {
+      return res.status(400).json({ error: 'invalid attachments' });
+    }
 
     const allowed = await checkSocketRateLimit(req.user.id, 'message', { windowMs: 60000, max: 60 });
     if (!allowed) return res.status(429).json({ error: 'rate limit exceeded, slow down' });
@@ -334,7 +338,7 @@ router.post('/:roomId/messages', async (req, res) => {
       room: roomId,
       sender: req.user.id,
       text: trimmedText,
-      attachments: Array.isArray(attachments) ? attachments : [],
+      attachments: safeAttachments,
       clientMsgId: clientMsgId || null,
       replyTo: validReplyTo,
       parentMessage: validParent,

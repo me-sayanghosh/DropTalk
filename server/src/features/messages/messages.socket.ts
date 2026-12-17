@@ -9,7 +9,7 @@ import { createNotification } from '../notifications/notifications.service';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
 import { parseMentions, resolveMentionIds } from './mentions';
-import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, getDMBlockError } from './messageRules';
+import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, getDMBlockError, sanitizeAttachments } from './messageRules';
 
 type AckFn = (payload: Record<string, unknown>) => void;
 
@@ -66,6 +66,8 @@ export function registerMessageHandlers(
         if (trimmedText.length > MAX_MESSAGE_LENGTH) {
           throw new Error(`message must be ${MAX_MESSAGE_LENGTH} characters or fewer`);
         }
+        const safeAttachments = sanitizeAttachments(attachments);
+        if (!safeAttachments) throw new Error('invalid attachments');
 
         const allowed = await checkSocketRateLimit(socket.user.id, 'message', { windowMs: 60000, max: 30 });
         if (!allowed) throw new Error('rate limit exceeded, slow down');
@@ -175,7 +177,7 @@ export function registerMessageHandlers(
           room: targetRoomId,
           sender: socket.user.id,
           text: trimmedText,
-          attachments: hasAttachments ? attachments : [],
+          attachments: safeAttachments,
           clientMsgId: rawClientMsgId,
           replyTo: validReplyTo,
           forwardedFrom: forwardedFrom || null,

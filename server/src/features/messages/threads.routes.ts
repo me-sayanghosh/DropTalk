@@ -7,7 +7,7 @@ import { requireAuth } from '../../shared/middleware/auth';
 import { getIO } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
-import { MAX_MESSAGE_LENGTH, consumeSlowMode } from './messageRules';
+import { MAX_MESSAGE_LENGTH, consumeSlowMode, sanitizeAttachments } from './messageRules';
 
 const DISAPPEARING_MS: Record<string, number> = {
   '24h': 24 * 60 * 60 * 1000,
@@ -86,6 +86,10 @@ async function handlePostThreadReply(req: Request, res: Response) {
     if (trimmed.length > MAX_MESSAGE_LENGTH) {
       return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
+    const safeAttachments = sanitizeAttachments(attachments);
+    if (!safeAttachments) {
+      return res.status(400).json({ error: 'invalid attachments' });
+    }
 
     const room = await checkRoomAccess(roomId, req.user.id, res);
     if (!room) return;
@@ -163,7 +167,7 @@ async function handlePostThreadReply(req: Request, res: Response) {
       room: roomId,
       sender: req.user.id,
       text: trimmed,
-      attachments: Array.isArray(attachments) ? attachments : [],
+      attachments: safeAttachments,
       parentMessage: parent._id,
       clientMsgId: clientMsgId || null,
       expiresAt,
