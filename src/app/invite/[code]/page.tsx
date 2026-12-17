@@ -16,6 +16,7 @@ interface GroupPreview {
   groupIcon?: string;
   groupDescription?: string;
   membersCount: number;
+  requiresApproval?: boolean;
 }
 
 export default function InvitePage() {
@@ -27,6 +28,7 @@ export default function InvitePage() {
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [group, setGroup] = useState<GroupPreview | null>(null);
+  const [requested, setRequested] = useState(false);
 
   useEffect(() => {
     if (!inviteCode) return;
@@ -51,6 +53,11 @@ export default function InvitePage() {
       setJoining(true);
       setError(null);
       const res = await api.post(`/rooms/join/${inviteCode}`);
+      if (res.data?.pending) {
+        // An admin has to let you in before you can read anything.
+        setRequested(true);
+        return;
+      }
       const roomId = res.data?.room?.id || group?.id;
       if (roomId) {
         router.push(`/channels/${roomId}`);
@@ -102,6 +109,22 @@ export default function InvitePage() {
               Return to Chats
             </Link>
           </div>
+        ) : group && requested ? (
+          <div className="py-8 flex flex-col items-center gap-3">
+            <div className="w-16 h-16 rounded-full bg-[var(--wa-green-primary,#00a884)]/10 text-[var(--wa-green-primary,#00a884)] flex items-center justify-center mb-2">
+              <Lock size={28} />
+            </div>
+            <h2 className="text-lg font-bold text-[var(--wa-text-primary,#e9edef)]">Request sent</h2>
+            <p className="text-xs text-[var(--wa-text-secondary,#8696a0)] max-w-xs">
+              An admin of {group.name} needs to approve you before you can see the group. You&apos;ll find it in your chats once they do.
+            </p>
+            <Link
+              href="/chat"
+              className="mt-4 px-6 py-2.5 rounded-full bg-[var(--wa-panel-header,#202c33)] hover:bg-[var(--wa-border,rgba(255,255,255,0.1))] text-xs font-semibold text-[var(--wa-text-primary,#e9edef)] transition-colors"
+            >
+              Back to chats
+            </Link>
+          </div>
         ) : group ? (
           <>
             {/* Group Icon */}
@@ -140,10 +163,10 @@ export default function InvitePage() {
               {joining ? (
                 <>
                   <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  <span>Joining Group...</span>
+                  <span>{group.requiresApproval ? 'Sending request...' : 'Joining Group...'}</span>
                 </>
               ) : (
-                <span>Join Group</span>
+                <span>{group.requiresApproval ? 'Request to join' : 'Join Group'}</span>
               )}
             </button>
 
