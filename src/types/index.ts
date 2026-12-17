@@ -92,6 +92,7 @@ export interface Room {
   groupDescription?: string;
   onlyAdminsCanMessage?: boolean;
   inviteCode?: string;
+  keyEpoch?: number;
   members?: RoomMember[];
   encryptedKeys?: EncryptedKeyEntry[];
   pendingRequests?: PendingRequest[];

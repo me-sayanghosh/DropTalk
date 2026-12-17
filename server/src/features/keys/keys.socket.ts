@@ -210,6 +210,35 @@ export function registerKeyHandlers(
     },
   );
 
+  // Admins need the public keys of the members who are online to wrap a new room key for
+  // them. Keys come from each member's own connection, so a member can only vouch for
+  // their own userId.
+  socket.on('room:key-public-keys', async ({ roomId }: { roomId: string }, ack?: AckFn) => {
+    try {
+      if (!roomId) throw new Error('roomId required');
+      const { room, member } = await verifyRoomKeyMember(roomId, socket.user.id, joined);
+      if (room.type !== 'private') throw new Error('key exchange only for private rooms');
+      if (member.role !== 'owner' && member.role !== 'moderator') {
+        throw new Error('only room admins can rotate the room key');
+      }
+
+      const memberIds = new Set(room.members.map((m) => m.user.toString()));
+      const seen = new Set<string>();
+      const keys: Array<{ userId: string; publicKeyJwk: unknown }> = [];
+      for (const s of await io.in(roomId).fetchSockets()) {
+        const id = s.user?.id;
+        if (!id || seen.has(id) || !memberIds.has(id) || !s.user?.publicKeyJwk) continue;
+        seen.add(id);
+        keys.push({ userId: id, publicKeyJwk: s.user.publicKeyJwk });
+      }
+      ack?.({ ok: true, keys, epoch: currentKeyEpoch(room) });
+    } catch (err) {
+      const message = getErrorMessage(err);
+      ack?.({ ok: false, error: message });
+      socket.emit('error', { message });
+    }
+  });
+
   // An admin client generated the next room key after a member was removed and wrapped it
   // for every remaining member it has a public key for. Members that were offline get
   // theirs later through the normal key-share flow.

@@ -20,9 +20,13 @@ import {
   decryptRoomKey,
   generateRoomKey,
   encryptText,
-  decryptText,
+  decryptRoomText,
   storeRoomKey,
   getRoomKey,
+  getRoomKeyEpoch,
+  getRoomKeyring,
+  noteRoomEpoch,
+  isRoomKeyStale,
   clearRoomKey,
 } from '../../../shared/utils/crypto';
 import { cacheManager } from '../../../shared/utils/cacheManager';
@@ -81,6 +85,29 @@ function extractMessageSenderId(m: Message): string | null {
     return m.sender.id || m.sender._id || null;
   }
   return typeof m.sender === 'string' ? m.sender : null;
+}
+
+interface KeyRequestResponse {
+  ok?: boolean;
+  hasKey?: boolean;
+  epoch?: number;
+  rotationNeeded?: boolean;
+  encryptedKeys?: Array<{ key: string; epoch?: number }>;
+}
+
+function emitWithAck<T extends Record<string, unknown>>(
+  socket: { emit: (event: string, ...args: unknown[]) => unknown },
+  event: string,
+  payload: unknown,
+  timeoutMs = 5000,
+): Promise<({ ok?: boolean; error?: string } & T) | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), timeoutMs);
+    socket.emit(event, payload, (resp: ({ ok?: boolean; error?: string } & T) | undefined) => {
+      clearTimeout(timer);
+      resolve(resp || null);
+    });
+  });
 }
 
 async function importStoredRsaPrivateKey(): Promise<CryptoKey | null> {
@@ -161,13 +188,19 @@ export default function useChat() {
     currentRoomRef.current = currentRoom?.id || null;
   }, [currentRoom]);
 
+  const rotatingRoomsRef = useRef<Set<string>>(new Set());
+  const membersRef = useRef<RoomMember[]>(members);
+  useEffect(() => {
+    membersRef.current = members;
+  }, [members]);
+
   const messagesRef = useRef<Message[]>(messages);
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
 
   const isPrivate = currentRoom?.type === 'private';
-  const hasKey = isPrivate && currentRoom?.id ? !!getRoomKey(currentRoom.id) : false;
+  const hasKey = isPrivate && currentRoom?.id ? !!getRoomKey(currentRoom.id) && !isRoomKeyStale(currentRoom.id) : false;
 
   useEffect(() => {
     const map: Record<string, string> = {};
@@ -229,10 +262,9 @@ export default function useChat() {
   }, [fetchRooms]);
 
   async function maybeDecrypt(roomId: string, message: Message) {
-    const aesKey = getRoomKey(roomId);
-    if (!aesKey || !message.text || message.deleted) return;
+    if (!getRoomKey(roomId) || !message.text || message.deleted) return;
     try {
-      const text = await decryptText(aesKey, message.text);
+      const text = await decryptRoomText(roomId, message.text);
       setDecryptedMessages((prev) => ({ ...prev, [message.id]: text }));
     } catch {
       setDecryptedMessages((prev) => ({ ...prev, [message.id]: '[decryption failed]' }));
@@ -265,38 +297,45 @@ export default function useChat() {
       socket.emit(
         'room:key-request',
         { roomId, publicKeyJwk },
-        async (resp: { ok?: boolean; hasKey?: boolean; encryptedKeys?: Array<{ key: string }> }) => {
+        async (resp: KeyRequestResponse) => {
           clearTimeout(timer);
           if (!resp?.ok) {
             done();
             return;
           }
-          if (resp.hasKey && resp.encryptedKeys) {
-            try {
-              const privKey = await importStoredRsaPrivateKey();
-              if (!privKey) {
-                done();
-                return;
-              }
-              for (const enc of resp.encryptedKeys) {
-                try {
-                  const aesKey = await decryptRoomKey(privKey, enc.key);
-                  storeRoomKey(roomId, aesKey);
-                  setKeyStatus('ready');
-                  decryptLoadedMessages(roomId, messagesRef.current);
-                  done();
-                  return;
-                } catch {
-                  // Try the next encrypted key envelope if the key pair rotated
-                }
-              }
-              setKeyStatus('error');
-            } catch (err) {
-              console.error('key decrypt failed:', err);
-              setKeyStatus('error');
+          noteRoomEpoch(roomId, resp.epoch);
+          try {
+            const privKey = await importStoredRsaPrivateKey();
+            if (!privKey) {
+              done();
+              return;
             }
-          } else {
-            setKeyStatus('waiting');
+            // One envelope per epoch: older ones keep history readable, the newest is
+            // the key for new messages.
+            let stored = 0;
+            for (const enc of resp.encryptedKeys || []) {
+              try {
+                storeRoomKey(roomId, await decryptRoomKey(privKey, enc.key), enc.epoch || 1);
+                stored++;
+              } catch {
+                // Envelope was wrapped for a key pair we no longer have; skip it.
+              }
+            }
+            if (stored > 0) decryptLoadedMessages(roomId, messagesRef.current);
+
+            if (getRoomKeyEpoch(roomId) >= (resp.epoch || 1)) {
+              setKeyStatus('ready');
+            } else if (resp.hasKey) {
+              setKeyStatus('error');
+            } else {
+              setKeyStatus('waiting');
+            }
+          } catch (err) {
+            console.error('key decrypt failed:', err);
+            setKeyStatus('error');
+          }
+          if (resp.rotationNeeded) {
+            void rotateRoomKeyRef.current(roomId);
           }
           done();
         },
@@ -304,26 +343,18 @@ export default function useChat() {
     });
   }
 
-  async function handleKeyReceive({ roomId, encryptedKey }: { roomId: string; encryptedKey: string }) {
+  async function handleKeyReceive({ roomId, encryptedKey, epoch }: { roomId: string; encryptedKey: string; epoch?: number }) {
     try {
       const privateKey = await importStoredRsaPrivateKey();
       if (!privateKey) return;
       const aesKey = await decryptRoomKey(privateKey, encryptedKey);
-      storeRoomKey(roomId, aesKey);
-      setKeyStatus('ready');
+      storeRoomKey(roomId, aesKey, epoch || 1);
 
       if (roomId === currentRoomRef.current) {
+        setKeyStatus(isRoomKeyStale(roomId) ? 'waiting' : 'ready');
         decryptLoadedMessages(roomId, messagesRef.current);
       }
-
-      const socket = getSocket();
-      if (socket) {
-        const pubJwk = await getPublicKeyJwk();
-        if (pubJwk) {
-          const myEncrypted = await encryptRoomKey(pubJwk, aesKey);
-          socket.emit('room:key-store', { roomId, encryptedKey: myEncrypted });
-        }
-      }
+      // The server already stored this envelope for us when it was shared.
     } catch (err) {
       console.error('key receive decrypt failed:', err);
     }
@@ -332,23 +363,81 @@ export default function useChat() {
   const handleKeyReceiveRef = useRef(handleKeyReceive);
   handleKeyReceiveRef.current = handleKeyReceive;
 
+  function isRoomAdmin(roomId: string): boolean {
+    const myId = userRef.current?.id;
+    if (!myId) return false;
+    const fromRooms = (roomsRef.current.find((r) => r.id === roomId)?.members as RoomMember[] | undefined) ?? [];
+    const list = roomId === currentRoomRef.current && membersRef.current.length > 0 ? membersRef.current : fromRooms;
+    const role = list.find((m) => m.user === myId)?.role;
+    return role === 'owner' || role === 'moderator';
+  }
+
+  /**
+   * After a member was removed, an admin generates the next room key and wraps it for
+   * every member who is online. Members who were offline get it through the usual
+   * key-share flow when they next open the room.
+   */
+  async function rotateRoomKey(roomId: string): Promise<void> {
+    const socket = getSocket();
+    if (!socket || rotatingRoomsRef.current.has(roomId)) return;
+    if (!isRoomAdmin(roomId)) return;
+    rotatingRoomsRef.current.add(roomId);
+    try {
+      const pub = await emitWithAck<{ keys?: Array<{ userId: string; publicKeyJwk: JsonWebKey }>; epoch?: number }>(
+        socket,
+        'room:key-public-keys',
+        { roomId },
+      );
+      if (!pub?.ok || !pub.epoch) return;
+
+      const targets = new Map<string, JsonWebKey>();
+      for (const k of pub.keys || []) targets.set(k.userId, k.publicKeyJwk);
+      const myId = userRef.current?.id;
+      const myPublic = await getPublicKeyJwk();
+      if (myId && myPublic) targets.set(myId, myPublic);
+
+      const aesKey = await generateRoomKey();
+      const keys: Array<{ userId: string; encryptedKey: string }> = [];
+      for (const [userId, jwk] of targets) {
+        try {
+          keys.push({ userId, encryptedKey: await encryptRoomKey(jwk, aesKey) });
+        } catch {
+          // A member with an unusable public key gets the key via key-share later.
+        }
+      }
+
+      const res = await emitWithAck<{ epoch?: number }>(socket, 'room:key-rotate', {
+        roomId,
+        epoch: pub.epoch,
+        keys,
+      });
+      if (res?.ok && res.epoch) {
+        storeRoomKey(roomId, aesKey, res.epoch);
+        if (roomId === currentRoomRef.current) {
+          setKeyStatus('ready');
+          decryptLoadedMessages(roomId, messagesRef.current);
+        }
+      }
+    } catch (err) {
+      console.error('[crypto] key rotation failed:', err);
+    } finally {
+      rotatingRoomsRef.current.delete(roomId);
+    }
+  }
+
+  const rotateRoomKeyRef = useRef(rotateRoomKey);
+  rotateRoomKeyRef.current = rotateRoomKey;
+
   async function setupPrivateRoom(room: Room) {
     const roomId = room.id;
-    if (getRoomKey(roomId)) {
+    noteRoomEpoch(roomId, room.keyEpoch);
+    if (getRoomKey(roomId) && !isRoomKeyStale(roomId)) {
       setKeyStatus('ready');
+      // Still register our public key with the server (admins need it to rotate the
+      // room key) and pick up any newer envelopes, without making the room wait.
+      void initiateKeyExchange(roomId);
       return;
     }
-
-    const socket = getSocket();
-    if (!socket) return;
-
-    const onKeyReceive = (payload: { roomId: string; encryptedKey: string }) => {
-      if (payload.roomId === roomId) {
-        socket.off('room:key-receive', onKeyReceive);
-        handleKeyReceiveRef.current(payload);
-      }
-    };
-    socket.on('room:key-receive', onKeyReceive);
     await initiateKeyExchange(roomId);
   }
 
@@ -468,10 +557,9 @@ export default function useChat() {
         setMessages((prev) =>
           prev.map((m) => (m.id === messageId ? { ...m, text, edited, editedAt } : m)),
         );
-        const aesKey = getRoomKey(roomId);
-        if (aesKey && text) {
+        if (getRoomKey(roomId) && text) {
           try {
-            const plain = await decryptText(aesKey, text);
+            const plain = await decryptRoomText(roomId, text);
             setDecryptedMessages((prev) => ({ ...prev, [messageId]: plain }));
           } catch {
             setDecryptedMessages((prev) => {
@@ -604,18 +692,33 @@ export default function useChat() {
     };
 
     const onKeyShareRequest = async ({ roomId, requesterId, requesterPublicKeyJwk }: { roomId: string; requesterId: string; requesterPublicKeyJwk?: JsonWebKey }) => {
-      const aesKey = getRoomKey(roomId);
-      if (!aesKey || !requesterPublicKeyJwk) return;
+      const ring = getRoomKeyring(roomId);
+      if (ring.length === 0 || !requesterPublicKeyJwk) return;
       try {
-        const encryptedKey = await encryptRoomKey(requesterPublicKeyJwk, aesKey);
-        socket.emit('room:key-share', {
-          roomId,
-          targetUserId: requesterId,
-          encryptedKey,
-        });
+        // Hand over every epoch we hold so the requester can read the history too.
+        const keys = [];
+        for (const { epoch, key } of ring) {
+          keys.push({ epoch, encryptedKey: await encryptRoomKey(requesterPublicKeyJwk, key) });
+        }
+        socket.emit('room:key-share', { roomId, targetUserId: requesterId, keys });
       } catch (err) {
         console.error('[crypto] key share failed:', err);
       }
+    };
+
+    const onKeyReceive = (payload: { roomId: string; encryptedKey: string; epoch?: number }) => {
+      handleKeyReceiveRef.current(payload);
+    };
+
+    // A member was removed: stop encrypting with the old key until the new one arrives.
+    const onKeyRotationNeeded = ({ roomId, epoch }: { roomId: string; epoch: number }) => {
+      noteRoomEpoch(roomId, epoch);
+      if (roomId === currentRoomRef.current) setKeyStatus('waiting');
+      void rotateRoomKeyRef.current(roomId);
+    };
+
+    const onKeyRotated = ({ roomId, epoch }: { roomId: string; epoch: number }) => {
+      noteRoomEpoch(roomId, epoch);
     };
 
     const onRequestGranted = ({ roomId, userId }: { roomId: string; userId: string }) => {
@@ -662,6 +765,9 @@ export default function useChat() {
     socket.on('message:read', onMessageRead);
     socket.on('presence:update', onPresenceUpdate);
     socket.on('room:key-share-request', onKeyShareRequest);
+    socket.on('room:key-receive', onKeyReceive);
+    socket.on('room:key-rotation-needed', onKeyRotationNeeded);
+    socket.on('room:key-rotated', onKeyRotated);
     socket.on('room:request-granted', onRequestGranted);
     socket.on('room:request-denied', onRequestDenied);
     socket.on('room:auto-join', onAutoJoin);
@@ -685,6 +791,9 @@ export default function useChat() {
       socket.off('message:read', onMessageRead);
       socket.off('presence:update', onPresenceUpdate);
       socket.off('room:key-share-request', onKeyShareRequest);
+      socket.off('room:key-receive', onKeyReceive);
+      socket.off('room:key-rotation-needed', onKeyRotationNeeded);
+      socket.off('room:key-rotated', onKeyRotated);
       socket.off('room:request-granted', onRequestGranted);
       socket.off('room:request-denied', onRequestDenied);
       socket.off('room:auto-join', onAutoJoin);
@@ -894,8 +1003,12 @@ export default function useChat() {
       // Never fall back to plaintext in an end-to-end encrypted room: if the room
       // key has not arrived yet, refuse to send instead of leaking the message.
       const aesKey = getRoomKey(currentRoom.id);
-      if (!aesKey) {
-        setToast('Encryption key not ready yet. Please wait a moment and try again.');
+      if (!aesKey || isRoomKeyStale(currentRoom.id)) {
+        setToast(
+          aesKey
+            ? 'Room key is being renewed after a member was removed. Please try again in a moment.'
+            : 'Encryption key not ready yet. Please wait a moment and try again.',
+        );
         return;
       }
       try {
@@ -1128,7 +1241,7 @@ export default function useChat() {
     const roomId = currentRoom.id;
     let payloadText = trimmed;
     const aesKey = currentRoom.type === 'private' ? getRoomKey(roomId) : undefined;
-    if (currentRoom.type === 'private' && !aesKey) {
+    if (currentRoom.type === 'private' && (!aesKey || isRoomKeyStale(roomId))) {
       setToast('Encryption key not ready yet. Please wait a moment and try again.');
       return;
     }

@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, type FormEvent } from 'react';
 import type { Socket } from 'socket.io-client';
 import { api, getSocket } from '../../../shared/utils';
 import { onSocketChange } from '../../../shared/utils/socket';
-import { getRoomKey, encryptText, decryptText } from '../../../shared/utils/crypto';
+import { getRoomKey, isRoomKeyStale, encryptText, decryptRoomText } from '../../../shared/utils/crypto';
 import { formatMessageTime } from '../../../shared/utils/dateUtils';
 import type { Message, Reaction } from '../../../types';
 
@@ -32,10 +32,9 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
 
   async function maybeDecryptReply(msg: Message) {
     if (!isPrivate || !msg.text || msg.deleted) return;
-    const aesKey = getRoomKey(roomId);
-    if (!aesKey) return;
+    if (!getRoomKey(roomId)) return;
     try {
-      const plain = await decryptText(aesKey, msg.text);
+      const plain = await decryptRoomText(roomId, msg.text);
       setDecryptedReplies((prev) => ({ ...prev, [msg.id]: plain }));
     } catch {
       setDecryptedReplies((prev) => ({ ...prev, [msg.id]: '[decryption failed]' }));
@@ -49,9 +48,8 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
     }
     setDecryptedReplies({});
     if (isPrivate && parentMessage.text && !parentMessage.deleted) {
-      const aesKey = getRoomKey(roomId);
-      if (aesKey) {
-        decryptText(aesKey, parentMessage.text)
+      if (getRoomKey(roomId)) {
+        decryptRoomText(roomId, parentMessage.text)
           .then((plain) => setDecryptedParent(plain))
           .catch(() => setDecryptedParent(null));
       } else {
@@ -142,8 +140,8 @@ export default function ThreadPanel({ parentMessage, roomId, meId, isPrivate, on
     let textToSend = t;
     const roomKey = getRoomKey(roomId);
     if (isPrivate) {
-      if (!roomKey) {
-        console.error('thread encrypt blocked: missing room key');
+      if (!roomKey || isRoomKeyStale(roomId)) {
+        console.error('thread encrypt blocked: missing or outdated room key');
         return;
       }
       try {

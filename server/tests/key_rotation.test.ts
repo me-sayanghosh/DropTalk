@@ -273,6 +273,30 @@ describe('room:key-rotate', () => {
   });
 });
 
+describe('room:key-public-keys', () => {
+  test('admins get the public keys of online members only', async () => {
+    const room = await makeRoom({ keyEpoch: 2 });
+    const io = createFakeIO();
+    const rid = room._id.toString();
+    const adminSock = io.connect(admin, rid);
+    io.connect(alice, rid);
+    // bob is a member but offline; outsider is online but not a member
+    const resp = await adminSock.trigger('room:key-public-keys', { roomId: rid });
+    expect(resp.ok).toBe(true);
+    expect(resp.epoch).toBe(2);
+    expect(resp.keys.map((k: any) => k.userId).sort()).toEqual([admin._id.toString(), alice._id.toString()].sort());
+  });
+
+  test('regular members cannot list public keys', async () => {
+    const room = await makeRoom({ keyEpoch: 2 });
+    const io = createFakeIO();
+    const rid = room._id.toString();
+    const aliceSock = io.connect(alice, rid);
+    const resp = await aliceSock.trigger('room:key-public-keys', { roomId: rid });
+    expect(resp.ok).toBe(false);
+  });
+});
+
 describe('room:key-share across epochs', () => {
   test('a member can hand a catching-up member every epoch it holds', async () => {
     const room = await makeRoom({ keyEpoch: 2 });

@@ -85,7 +85,10 @@ export async function decryptRoomKey(privateKey: CryptoKey, encryptedBase64: str
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   const rawKey = await window.crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, bytes);
-  return window.crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM', length: 256 }, false, [
+  // Extractable on purpose: a member must be able to re-wrap the room key for people who
+  // join later and for the next member who asks for it. With `false`, exportKey throws
+  // and only the key's original creator could ever share it.
+  return window.crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM', length: 256 }, true, [
     'encrypt',
     'decrypt',
   ]);
@@ -115,24 +118,72 @@ export async function decryptText(aesKey: CryptoKey, ciphertextBase64: string): 
   return new TextDecoder().decode(decrypted);
 }
 
-const roomKeys: Record<string, CryptoKey> = {};
+// Each room has a keyring: one AES key per epoch. A new epoch starts whenever a member
+// is removed, so new messages use a key the removed member never received, while the
+// older keys stay around to read history.
+const roomKeyrings: Record<string, Map<number, CryptoKey>> = {};
+// The newest epoch we know the room has reached, which can be ahead of our keyring.
+const roomEpochs: Record<string, number> = {};
 
-export function storeRoomKey(roomId: string, aesKey: CryptoKey): void {
-  roomKeys[roomId] = aesKey;
+export function storeRoomKey(roomId: string, aesKey: CryptoKey, epoch = 1): void {
+  if (!roomKeyrings[roomId]) roomKeyrings[roomId] = new Map();
+  roomKeyrings[roomId].set(epoch, aesKey);
+  if ((roomEpochs[roomId] || 0) < epoch) roomEpochs[roomId] = epoch;
 }
 
+export function getRoomKeyEpoch(roomId?: string | null): number {
+  const ring = roomId ? roomKeyrings[roomId] : undefined;
+  return ring && ring.size ? Math.max(...ring.keys()) : 0;
+}
+
+/** The newest key we hold, which is the one new messages must be encrypted with. */
 export function getRoomKey(roomId?: string | null): CryptoKey | null {
   if (!roomId) return null;
-  return roomKeys[roomId] || null;
+  const epoch = getRoomKeyEpoch(roomId);
+  return epoch ? roomKeyrings[roomId].get(epoch) || null : null;
+}
+
+export function getRoomKeyring(roomId: string): Array<{ epoch: number; key: CryptoKey }> {
+  const ring = roomKeyrings[roomId];
+  if (!ring) return [];
+  return [...ring.entries()].sort((a, b) => a[0] - b[0]).map(([epoch, key]) => ({ epoch, key }));
+}
+
+/** Record that the room has moved to `epoch`; sending pauses until we hold that key. */
+export function noteRoomEpoch(roomId: string, epoch?: number | null): void {
+  if (epoch && epoch > (roomEpochs[roomId] || 0)) roomEpochs[roomId] = epoch;
+}
+
+/** True when the room has rotated to a key we have not received yet. */
+export function isRoomKeyStale(roomId?: string | null): boolean {
+  if (!roomId) return false;
+  return getRoomKeyEpoch(roomId) < (roomEpochs[roomId] || 0);
+}
+
+/** Decrypt with the newest key first, falling back to older epochs. */
+export async function decryptRoomText(roomId: string, ciphertextBase64: string): Promise<string> {
+  const ring = getRoomKeyring(roomId).reverse();
+  if (ring.length === 0) throw new Error('no room key');
+  let lastError: unknown;
+  for (const { key } of ring) {
+    try {
+      return await decryptText(key, ciphertextBase64);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError;
 }
 
 export function clearRoomKey(roomId: string): void {
-  delete roomKeys[roomId];
+  delete roomKeyrings[roomId];
+  delete roomEpochs[roomId];
 }
 
 export function clearAllCryptoKeys(): void {
   if (typeof window !== 'undefined') {
     localStorage.removeItem(STORAGE_KEYS.RSA_KEYS);
   }
-  for (const k in roomKeys) delete roomKeys[k];
+  for (const k in roomKeyrings) delete roomKeyrings[k];
+  for (const k in roomEpochs) delete roomEpochs[k];
 }

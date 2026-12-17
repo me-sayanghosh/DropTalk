@@ -23,6 +23,11 @@ export {
   storeRoomKey,
   getRoomKey,
   clearRoomKey,
+  getRoomKeyEpoch,
+  getRoomKeyring,
+  noteRoomEpoch,
+  isRoomKeyStale,
+  decryptRoomText,
   clearAllCryptoKeys,
 } from './crypto';
 export {
