@@ -12,7 +12,9 @@ import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
 import { mentionsForMessage } from './mentions';
 import {
-  MAX_EMOJI_LENGTH,
+  parseReaction,
+  reactionKey,
+  reactionNotificationTitle,
   MAX_ENCRYPTED_MESSAGE_LENGTH,
   MAX_MESSAGE_LENGTH,
   attachmentRoomError,
@@ -484,7 +486,6 @@ export function registerMessageHandlers(
       if (!roomId || !messageId || typeof emoji !== 'string' || !emoji.trim()) {
         throw new Error('roomId, messageId, and emoji required');
       }
-      if (emoji.length > MAX_EMOJI_LENGTH) throw new Error('invalid emoji');
       if (!joined.has(roomId)) throw new Error('join the room first');
 
       const room = await Room.findById(roomId);
@@ -494,6 +495,9 @@ export function registerMessageHandlers(
         socket.leave(roomId);
         throw new Error('not a member of this room');
       }
+
+      const parsed = parseReaction(room, emoji);
+      if (!parsed.ok) throw new Error(parsed.error);
 
       let msg = await Message.findOne({ _id: messageId, room: roomId });
       if (!msg) throw new Error('message not found');
@@ -508,20 +512,20 @@ export function registerMessageHandlers(
         attempts++;
         try {
           isAdded = false;
-          const reaction = msg.reactions.find((r) => r.emoji === emoji);
+          const reaction = msg.reactions.find((r) => reactionKey(r.emoji) === parsed.key);
           if (reaction) {
             const userIdx = reaction.users.findIndex((u) => u.toString() === socket.user.id);
             if (userIdx >= 0) {
               reaction.users.splice(userIdx, 1);
               if (reaction.users.length === 0) {
-                msg.reactions.pull({ emoji });
+                msg.reactions.pull({ emoji: reaction.emoji });
               }
             } else {
               reaction.users.push(userObjectId);
               isAdded = true;
             }
           } else {
-            msg.reactions.push({ emoji, users: [userObjectId] });
+            msg.reactions.push({ emoji: parsed.emoji, users: [userObjectId] });
             isAdded = true;
           }
 
@@ -549,12 +553,12 @@ export function registerMessageHandlers(
       io.to(roomId).emit('message:reaction', { roomId, messageId, reactions });
 
       if (isAdded && msg.sender.toString() !== socket.user.id) {
-        const reactedRoom = await Room.findById(roomId).select('type').lean();
+        const reactedRoom = await Room.findById(roomId).select('type isDM dmEncrypted').lean();
         createNotification({
           userId: msg.sender.toString(),
           actorId: socket.user.id,
           type: 'reaction',
-          title: `@${socket.user.username} reacted with ${emoji}`,
+          title: reactionNotificationTitle(reactedRoom || {}, socket.user.username, parsed.emoji),
           message: previewForRoom(reactedRoom || {}, msg.text, 100, 'Reacted to your message'),
           link: '/chat',
           roomId,

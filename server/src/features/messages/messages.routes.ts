@@ -13,7 +13,9 @@ import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 import { mentionsForMessage } from './mentions';
 import { isEncryptedRoom } from '../rooms/encryption';
 import {
-  MAX_EMOJI_LENGTH,
+  parseReaction,
+  reactionKey,
+  reactionNotificationTitle,
   MAX_ENCRYPTED_MESSAGE_LENGTH,
   MAX_MESSAGE_LENGTH,
   attachmentRoomError,
@@ -559,18 +561,17 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
     const messageId = String(req.params.messageId);
     const { emoji } = req.body || {};
 
-    if (!emoji || typeof emoji !== 'string' || !emoji.trim() || emoji.trim().length > MAX_EMOJI_LENGTH) {
-      return res.status(400).json({ error: 'Emoji required' });
-    }
-
     const room = await verifyRoomAccess(roomId, req.user.id, res, true);
     if (!room) return;
+
+    const parsed = parseReaction(room, emoji);
+    if (!parsed.ok) return res.status(400).json({ error: parsed.error });
 
     let message = await Message.findOne({ _id: messageId, room: roomId });
     if (!message) return res.status(404).json({ error: 'message not found' });
     if (message.deleted) return res.status(400).json({ error: 'cannot react to a deleted message' });
 
-    const cleanEmoji = emoji.trim();
+    const cleanEmoji = parsed.emoji;
     const userObjectId = new mongoose.Types.ObjectId(req.user.id);
     let isAdded = false;
     let saved = false;
@@ -580,14 +581,14 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
       attempts++;
       try {
         isAdded = false;
-        const reaction = message.reactions.find((r) => r.emoji === cleanEmoji);
+        const reaction = message.reactions.find((r) => reactionKey(r.emoji) === parsed.key);
 
         if (reaction) {
           const userIdx = reaction.users.findIndex((u) => u.toString() === req.user.id);
           if (userIdx >= 0) {
             reaction.users.splice(userIdx, 1);
             if (reaction.users.length === 0) {
-              message.reactions.pull({ emoji: cleanEmoji });
+              message.reactions.pull({ emoji: reaction.emoji });
             }
           } else {
             reaction.users.push(userObjectId);
@@ -622,12 +623,12 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
     getIO()?.to(roomId).emit('message:reaction', { roomId, messageId, reactions: formattedReactions });
 
     if (isAdded && message.sender.toString() !== req.user.id) {
-      const reactedRoom = await Room.findById(roomId).select('type').lean();
+      const reactedRoom = await Room.findById(roomId).select('type isDM dmEncrypted').lean();
       createNotification({
         userId: message.sender.toString(),
         actorId: req.user.id,
         type: 'reaction',
-        title: `@${req.user.username} reacted with ${cleanEmoji}`,
+        title: reactionNotificationTitle(reactedRoom || {}, req.user.username, cleanEmoji),
         message: previewForRoom(reactedRoom || {}, message.text, 100, 'Reacted to your message'),
         link: '/chat',
         roomId,

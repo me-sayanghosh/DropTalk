@@ -207,3 +207,46 @@ export function sealedContentError(
 export function extrasToStore(room: RoomLike, extras: unknown): string {
   return isEncryptedRoom(room) && typeof extras === 'string' ? extras : '';
 }
+
+/**
+ * Reactions. In an encrypted room the emoji says how people feel about a message, so the
+ * sender seals it: "rx1.<tag>.<ciphertext>". The tag is a keyed hash of the emoji, the
+ * same for everyone in the room, so the server can still group and toggle reactions
+ * without knowing which emoji they are.
+ */
+const SEALED_REACTION_RE = /^rx1\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9+/]{16,200}={0,2})$/;
+
+export interface ParsedReaction {
+  ok: boolean;
+  emoji: string;
+  key: string;
+  error: string;
+}
+
+const rejectReaction = (error: string): ParsedReaction => ({ ok: false, emoji: '', key: '', error });
+
+export function parseReaction(room: { type?: string | null; isDM?: boolean | null; dmEncrypted?: boolean | null }, raw: unknown): ParsedReaction {
+  if (typeof raw !== 'string' || !raw.trim()) return rejectReaction('Emoji required');
+  const emoji = raw.trim();
+  if (isEncryptedRoom(room)) {
+    const match = SEALED_REACTION_RE.exec(emoji);
+    if (!match) return rejectReaction('reactions must be encrypted in this room');
+    return { ok: true, emoji, key: match[1], error: '' };
+  }
+  if (emoji.length > MAX_EMOJI_LENGTH || emoji.startsWith('rx1.')) return rejectReaction('invalid emoji');
+  return { ok: true, emoji, key: emoji, error: '' };
+}
+
+/** What identifies a stored reaction when deciding whether two are "the same". */
+export function reactionKey(stored: string): string {
+  const match = SEALED_REACTION_RE.exec(stored);
+  return match ? match[1] : stored;
+}
+
+export function reactionNotificationTitle(
+  room: { type?: string | null; isDM?: boolean | null; dmEncrypted?: boolean | null },
+  username: string,
+  emoji: string,
+): string {
+  return isEncryptedRoom(room) ? `@${username} reacted to your message` : `@${username} reacted with ${emoji}`;
+}

@@ -18,6 +18,9 @@ import {
   clearSlowModeState,
   extrasToStore,
   messageLengthError,
+  parseReaction,
+  reactionKey,
+  reactionNotificationTitle,
   sanitizeAttachments,
   sealedContentError,
 } from '../src/features/messages/messageRules';
@@ -233,5 +236,66 @@ describe('sealed content in encrypted rooms', () => {
     expect(messageLengthError(publicRoom, long)).toMatch(/characters or fewer/);
     expect(messageLengthError(privateRoom, long)).toBeNull();
     expect(messageLengthError(privateRoom, 'a'.repeat(MAX_ENCRYPTED_MESSAGE_LENGTH + 1))).toBe('message is too long');
+  });
+});
+
+describe('sealed reactions', () => {
+  const tagA = 'A'.repeat(22);
+  const tagB = 'B'.repeat(22);
+  const sealedA1 = `rx1.${tagA}.${'Zm9v'.repeat(8)}`;
+  const sealedA2 = `rx1.${tagA}.${'YmFy'.repeat(8)}`;
+  const sealedB = `rx1.${tagB}.${'Zm9v'.repeat(8)}`;
+  const privateRoom = { type: 'private', isDM: false };
+  const publicRoom = { type: 'public' };
+
+  test('encrypted rooms accept only sealed reactions and key them by tag', () => {
+    expect(parseReaction(privateRoom, '👍').ok).toBe(false);
+    const parsed = parseReaction(privateRoom, sealedA1);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.key).toBe(tagA);
+    expect(reactionKey(sealedA1)).toBe(reactionKey(sealedA2));
+    expect(reactionKey(sealedA1)).not.toBe(reactionKey(sealedB));
+    expect(parseReaction(privateRoom, `rx1.short.${'Zm9v'.repeat(8)}`).ok).toBe(false);
+  });
+
+  test('plaintext rooms keep plain emoji and cannot smuggle the sealed format', () => {
+    expect(parseReaction(publicRoom, '👍')).toMatchObject({ ok: true, key: '👍' });
+    expect(parseReaction(publicRoom, sealedA1).ok).toBe(false);
+    expect(parseReaction(publicRoom, 'x'.repeat(33)).ok).toBe(false);
+    expect(reactionKey('👍')).toBe('👍');
+  });
+
+  test('notifications never name the emoji in encrypted rooms', () => {
+    expect(reactionNotificationTitle(privateRoom, 'sam', sealedA1)).toBe('@sam reacted to your message');
+    expect(reactionNotificationTitle(publicRoom, 'sam', '👍')).toBe('@sam reacted with 👍');
+  });
+
+  test('toggling over REST groups by tag and stores only sealed values', async () => {
+    const a = await User.create({ username: 'seal_rx_a', email: 'seal_rx_a@test.com' });
+    const b = await User.create({ username: 'seal_rx_b', email: 'seal_rx_b@test.com' });
+    const room = await Room.create({
+      name: 'seal-rx-room',
+      createdBy: a._id,
+      type: 'private',
+      members: [{ user: a._id, role: 'owner' }, { user: b._id, role: 'member' }],
+    });
+    const sent = await call('POST', `/api/rooms/${room._id}/messages`, token(a), { text: 'Zm9vYmFy' });
+    expect(sent.status).toBe(201);
+    const url = `/api/rooms/${room._id}/messages/${sent.body.message.id}/react`;
+
+    expect((await call('POST', url, token(b), { emoji: '👍' })).status).toBe(400);
+
+    const first = await call('POST', url, token(a), { emoji: sealedA1 });
+    expect(first.status).toBe(200);
+    // A different ciphertext of the same emoji (same tag) joins the existing reaction.
+    const second = await call('POST', url, token(b), { emoji: sealedA2 });
+    expect(second.body.reactions).toHaveLength(1);
+    expect(second.body.reactions[0].users).toHaveLength(2);
+    const other = await call('POST', url, token(b), { emoji: sealedB });
+    expect(other.body.reactions).toHaveLength(2);
+
+    // Same tag again removes that user's reaction.
+    const removed = await call('POST', url, token(b), { emoji: sealedA2 });
+    expect(removed.body.reactions.find((r: any) => reactionKey(r.emoji) === tagA).users).toHaveLength(1);
   });
 });
