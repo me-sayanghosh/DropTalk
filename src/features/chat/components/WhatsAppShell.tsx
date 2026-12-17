@@ -32,6 +32,7 @@ import { api } from '../../../shared/utils/api';
 import { getSocket } from '../../../shared/utils';
 import { onSocketChange } from '../../../shared/utils/socket';
 import { useToast } from '../../../shared/context/ToastContext';
+import { sendToConversation, startDM } from '../../../shared/utils/dmCrypto';
 import {
   buildChatItems,
   ChatListTab,
@@ -271,14 +272,12 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
     try {
       const existingDM = conversations.find((c) => getEntityId(c.partner) === partnerId);
       if (existingDM) {
-        await api.post(`/dm/${getEntityId(existingDM)}/messages`, { text });
+        await sendToConversation({ id: getEntityId(existingDM), dmEncrypted: existingDM.dmEncrypted }, text);
         onSelectDM(existingDM);
         return;
       }
-      const res = await api.post('/dm/send', { toUserId: partnerId, text });
-      if (res.data?.room) {
-        onSelectDM(res.data.room);
-      }
+      const { room } = await startDM(partnerId, text);
+      if (room) onSelectDM(room);
     } catch (err: unknown) {
       showToast(getErrorText(err, 'Failed to reply to status'), 'error');
     }
@@ -323,7 +322,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
           onDelete={onDeleteMessage}
           onDeleteForMe={onDeleteForMe}
           onMediaClick={handleOpenMedia}
-          roomId={activeDM ? undefined : activeRoom?.id}
+          roomId={activeDM ? (activeDM.dmEncrypted ? getEntityId(activeDM) : undefined) : activeRoom?.id}
         />
       );
     });
@@ -370,7 +369,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
         >
           <WhatsAppHeader
             title={currentChatTitle}
-            subtitle={effectiveActiveDM ? (isCurrentOnline ? 'online' : 'offline') : `${effectiveActiveRoom?.members?.length || 0} participants`}
+            subtitle={effectiveActiveDM ? `${isCurrentOnline ? 'online' : 'offline'} · ${effectiveActiveDM.dmEncrypted ? '🔒 end-to-end encrypted' : 'not end-to-end encrypted'}` : `${effectiveActiveRoom?.members?.length || 0} participants`}
             avatar={currentChatAvatar}
             isOnline={isCurrentOnline}
             isTyping={isCurrentTyping}
@@ -657,10 +656,9 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                   onSelectDM(found);
                   return;
                 }
-                api
-                  .post('/dm/send', { toUserId: targetUserId, text: 'Hi! Started a new chat.' })
-                  .then((res) => {
-                    if (res.data?.room) onSelectDM(res.data.room);
+                startDM(targetUserId, 'Hi! Started a new chat.')
+                  .then(({ room }) => {
+                    if (room) onSelectDM(room);
                   })
                   .catch((err: unknown) => {
                     showToast(getErrorText(err, 'Failed to start direct message'), 'error');

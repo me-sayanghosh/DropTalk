@@ -27,6 +27,7 @@ import NavRail from '../../../shared/components/NavRail';
 import ClassicChatModals from '../components/ClassicChatModals';
 import UserProfileCard from '../components/UserProfileCard';
 import { uploadAttachment } from '../../../shared/utils/attachmentCrypto';
+import { isEncryptedDM } from '../../../shared/utils/dmCrypto';
 import KeyRestorePrompt from '../components/KeyRestorePrompt';
 import CreateChannelModal from '../components/CreateChannelModal';
 import QuickSwitcherModal from '../components/QuickSwitcherModal';
@@ -320,6 +321,20 @@ export default function Chat() {
     }
   }
 
+  // Forwarding takes a message out of its conversation. Out of an encrypted DM it would
+  // hand the plaintext to somewhere that may not be encrypted, so it is not offered.
+  const handleForward: typeof forwardMessage = async (target, message) => {
+    if (currentDM && isEncryptedDM(currentDM)) {
+      showToast?.({
+        title: 'Forward',
+        message: "Messages can't be forwarded out of encrypted chats.",
+        type: 'error',
+      });
+      return;
+    }
+    await forwardMessage(target, message);
+  };
+
   const handleStartCall = (
     toUserId: string | null,
     roomId: string | null,
@@ -392,7 +407,7 @@ export default function Chat() {
           activeRoomCall={currentRoom ? activeRoomCalls?.[currentRoom.id] : null}
           onJoinRoomCall={(roomId) => joinRoomCall(roomId)}
           canJoinRoomCall={callState === 'idle'}
-          onForwardMessage={forwardMessage}
+          onForwardMessage={handleForward}
           onLeaveRoom={leaveRoom}
           onBlockUser={(targetUserId) => {
             setUser((prev) => {
@@ -424,7 +439,16 @@ export default function Chat() {
           }}
           onUploadFile={(f) =>
             // Files shared in a private room are encrypted in the browser first.
-            uploadAttachment(f, !currentDM && currentRoom?.type === 'private' ? currentRoom.id : null)
+            uploadAttachment(
+              f,
+              currentDM
+                ? isEncryptedDM(currentDM)
+                  ? getEntityId(currentDM)
+                  : null
+                : currentRoom?.type === 'private'
+                  ? currentRoom.id
+                  : null,
+            )
           }
         />
 
@@ -966,7 +990,7 @@ export default function Chat() {
         onCloseForwardModal={() => setForwardMsg(null)}
         rooms={rooms}
         conversations={conversations}
-        onForwardMessage={forwardMessage}
+        onForwardMessage={handleForward}
         showChannelSettingsModal={showChannelSettingsModal}
         onCloseChannelSettingsModal={() => setShowChannelSettingsModal(false)}
         onSelectRoom={selectRoom}

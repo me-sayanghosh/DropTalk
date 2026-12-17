@@ -83,6 +83,8 @@ export interface Room {
   isDM?: boolean;
   dmStatus?: 'pending' | 'accepted';
   dmInitiator?: string;
+  /** True for DMs created with a room key; older DMs hold plaintext. */
+  dmEncrypted?: boolean;
   topic?: string;
   category?: string;
   slowMode?: number;

@@ -31,6 +31,7 @@ import {
 } from '../../../shared/utils/crypto';
 import { toWireAttachment } from '../../../shared/utils/attachmentCrypto';
 import { loadMemberIdentities, publishIdentityKey } from '../../../shared/utils/safetyNumber';
+import { startDM } from '../../../shared/utils/dmCrypto';
 import { cacheManager } from '../../../shared/utils/cacheManager';
 import type {
   Room,
@@ -1390,13 +1391,20 @@ export default function useChat() {
         forwardedFrom,
       });
     } else {
-      await api.post('/dm/send', {
-        toUserId: target.id,
-        text: message.text || '',
-        attachments: message.attachments || [],
-        isForwarded: true,
-        forwardedCount: nextForwardCount,
-      });
+      try {
+        await startDM(target.id, message.text || '', {
+          attachments: message.attachments || [],
+          isForwarded: true,
+          forwardedCount: nextForwardCount,
+        });
+      } catch (err) {
+        const detail = (err as { response?: { data?: { error?: string } } }).response?.data?.error;
+        setToast(
+          detail?.includes('must be encrypted')
+            ? "Files can't be forwarded into an encrypted chat."
+            : detail || 'Could not forward the message.',
+        );
+      }
     }
   }
 

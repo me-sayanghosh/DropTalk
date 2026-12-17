@@ -240,6 +240,17 @@ describe('End-to-end encrypted DMs', () => {
     expect(await Room.countDocuments({ isDM: true })).toBe(0);
   });
 
+  test('an existing encrypted conversation cannot be re-keyed or sent plaintext through /send', async () => {
+    const aliceToken = makeToken(alice);
+    await request('POST', '/api/dm/send', aliceToken, { toUserId: bob._id.toString(), text: 'Y2lw', encryption: enc });
+    const again = await request('POST', '/api/dm/send', aliceToken, { toUserId: bob._id.toString(), text: 'Y2lw', encryption: { selfKey: 'x', partnerKey: 'y' } });
+    expect(again.status).toBe(409);
+    const plain = await request('POST', '/api/dm/send', aliceToken, { toUserId: bob._id.toString(), text: 'plaintext into encrypted' });
+    expect(plain.status).toBe(409);
+    const room: any = await Room.findOne({ isDM: true });
+    expect(room.encryptedKeys.map((k: any) => k.key).sort()).toEqual(['partner-envelope', 'self-envelope']);
+  });
+
   test('refuses to mix encrypted and plaintext in an existing conversation', async () => {
     const aliceToken = makeToken(alice);
     await request('POST', '/api/dm/send', aliceToken, { toUserId: bob._id.toString(), text: 'plain hello' });

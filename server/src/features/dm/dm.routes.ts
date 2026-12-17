@@ -130,6 +130,7 @@ router.post('/send', async (req, res) => {
       'members.user': { $all: [fromUserId, toUserId] },
     });
 
+    let created = false;
     if (!room) {
       const dmName = `dm-${[fromUserId, toUserId].sort().join('-')}`;
       try {
@@ -152,6 +153,7 @@ router.post('/send', async (req, res) => {
             { user: toUserId, role: 'member' },
           ],
         });
+        created = true;
       } catch (createErr: unknown) {
         if ((createErr as { code?: number })?.code === 11000) {
           room = await Room.findOne({ name: dmName });
@@ -164,9 +166,10 @@ router.post('/send', async (req, res) => {
       }
     }
 
-    // The text was (or was not) encrypted for a conversation that did not exist yet.
-    // If it does exist and works the other way, refuse rather than mix the two.
-    if (!!room.dmEncrypted !== wantsEncryption) {
+    // Key envelopes and the encrypted first message are only meaningful for a conversation
+    // this request created. If it already exists, the client has to use that conversation's
+    // own key (or plaintext, for an older DM), so refuse rather than mix them.
+    if (!created && (wantsEncryption || room.dmEncrypted)) {
       return res.status(409).json({
         error: 'This conversation already exists. Open it and send your message there.',
         code: 'dm_exists',

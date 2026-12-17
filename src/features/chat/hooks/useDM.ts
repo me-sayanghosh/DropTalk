@@ -6,6 +6,16 @@ import { getSocket, sendDMMessageHttp, isSocketConnected } from '../../../shared
 import { onSocketChange } from '../../../shared/utils/socket';
 import { cacheManager } from '../../../shared/utils/cacheManager';
 import { Room, Message, Attachment, Reaction } from '../../../types';
+import { toWireAttachment } from '../../../shared/utils/attachmentCrypto';
+import {
+  decryptDmMessage,
+  decryptDmMessages,
+  encryptDmText,
+  ensureDmKey,
+  isEncryptedDM,
+  publishOwnIdentityKey,
+  startDM,
+} from '../../../shared/utils/dmCrypto';
 
 function getId(item: { id?: string; _id?: string } | null | undefined): string {
   return (item?.id || item?._id || '').toString();
@@ -68,15 +78,27 @@ export default function useDM() {
     }
   }, [user?.id]);
 
-  const fetchDMMessages = useCallback(async (roomId?: string | null) => {
+  const isEncryptedConversation = useCallback((roomId: string, hint?: boolean) => {
+    if (hint !== undefined) return hint;
+    return isEncryptedDM(conversationsRef.current.find((c) => getId(c) === roomId));
+  }, []);
+
+  const fetchDMMessages = useCallback(async (roomId?: string | null, encryptedHint?: boolean) => {
     if (!roomId) return [];
     const roomIdStr = roomId.toString();
     try {
       setLoading(true);
       const { data } = await api.get(`/dm/${roomIdStr}/messages`);
-      const msgs: Message[] = data.messages || [];
-      setDmMessages(msgs);
-      cacheManager.setRoomMessages(roomIdStr, msgs);
+      let msgs: Message[] = data.messages || [];
+      if (isEncryptedConversation(roomIdStr, encryptedHint)) {
+        // Ciphertext never goes into the local message cache.
+        await ensureDmKey(roomIdStr);
+        msgs = await decryptDmMessages(roomIdStr, msgs);
+        setDmMessages(msgs);
+      } else {
+        setDmMessages(msgs);
+        cacheManager.setRoomMessages(roomIdStr, msgs);
+      }
       return msgs;
     } catch (err) {
       console.warn('Failed to fetch DM messages:', err);
@@ -84,7 +106,7 @@ export default function useDM() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isEncryptedConversation]);
 
   const openDM = useCallback(
     async (room: Room | null) => {
@@ -95,7 +117,7 @@ export default function useDM() {
       const socket = getSocket();
       socket?.emit('room:join', { roomId: roomIdStr });
 
-      const msgs = await fetchDMMessages(roomIdStr);
+      const msgs = await fetchDMMessages(roomIdStr, isEncryptedDM(room));
       const lastMsg = msgs[msgs.length - 1];
       if (lastMsg?.id) {
         socket?.emit('message:read', { roomId: roomIdStr, lastReadMessageId: lastMsg.id });
@@ -104,12 +126,16 @@ export default function useDM() {
     [fetchDMMessages]
   );
 
+  useEffect(() => {
+    if (user) void publishOwnIdentityKey();
+  }, [user]);
+
   const sendDMRequest = useCallback(
     async (toUserId: string, initialText: string) => {
       try {
-        const { data } = await api.post('/dm/send', { toUserId, text: initialText });
+        const { room } = await startDM(toUserId, initialText);
         await fetchConversations();
-        return data.room;
+        return room;
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Failed to send DM';
         console.error('[useDM] sendDMRequest error:', msg);
@@ -175,16 +201,24 @@ export default function useDM() {
         )
       );
 
+      const encrypted = isEncryptedDM(currentDM);
       try {
-        const confirmedMsg: Message = await sendDMMessageHttp(roomIdStr, {
-          text: text.trim(),
-          attachments,
+        let wireText = text.trim();
+        if (encrypted) {
+          // Never fall back to plaintext in an encrypted conversation.
+          if (!(await ensureDmKey(roomIdStr))) throw new Error('encryption key not available');
+          if (wireText) wireText = await encryptDmText(roomIdStr, wireText);
+        }
+        const sent: Message = await sendDMMessageHttp(roomIdStr, {
+          text: wireText,
+          attachments: attachments.map(toWireAttachment),
           clientMsgId,
           location,
           isVoiceNote: !!isVoiceNote,
           voiceDuration: voiceMeta?.voiceDuration || 0,
           voiceWaveform: voiceMeta?.voiceWaveform || [],
         });
+        const confirmedMsg = encrypted && sent ? await decryptDmMessage(roomIdStr, sent) : sent;
 
         if (confirmedMsg) {
           setDmMessages((prev) => {
@@ -198,7 +232,7 @@ export default function useDM() {
             return [...prev, confirmedMsg];
           });
 
-          cacheManager.appendRoomMessage(roomIdStr, confirmedMsg);
+          if (!encrypted) cacheManager.appendRoomMessage(roomIdStr, confirmedMsg);
 
           setConversations((prev) =>
             prev.map((c) =>
@@ -276,8 +310,16 @@ export default function useDM() {
     if (!socket) return;
     const activeDmId = getId(currentDM);
 
-    function onMessageNew({ roomId, message }: { roomId: string; message: Message }) {
+    async function onMessageNew({ roomId, message: incoming }: { roomId: string; message: Message }) {
       const targetRoomId = roomId?.toString();
+      let message = incoming;
+      const knownConvo =
+        getId(currentDM) === targetRoomId ? currentDM : conversationsRef.current.find((c) => getId(c) === targetRoomId);
+      const encrypted = isEncryptedDM(knownConvo);
+      if (encrypted) {
+        await ensureDmKey(targetRoomId);
+        message = await decryptDmMessage(targetRoomId, incoming);
+      }
       const senderId = extractSenderId(message.sender, message.senderId);
       const isMine = senderId === user?.id;
 
@@ -315,7 +357,7 @@ export default function useDM() {
           if (prev.some((m) => getId(m) === message.id)) return prev;
           return [...prev, message];
         });
-        cacheManager.appendRoomMessage(targetRoomId, message);
+        if (!encrypted) cacheManager.appendRoomMessage(targetRoomId, message);
       }
     }
 
@@ -368,10 +410,10 @@ export default function useDM() {
       }
     }
 
-    function onMessageEdited({
+    async function onMessageEdited({
       roomId,
       messageId,
-      text,
+      text: rawText,
       edited,
       editedAt,
     }: {
@@ -382,6 +424,10 @@ export default function useDM() {
       editedAt: string;
     }) {
       if (activeDmId && roomId?.toString() === activeDmId) {
+        let text = rawText;
+        if (isEncryptedDM(currentDM)) {
+          text = (await decryptDmMessage(activeDmId, { id: messageId, text: rawText } as Message)).text || '';
+        }
         setDmMessages((prev) =>
           prev.map((m) => (getId(m) === messageId ? { ...m, text, edited, editedAt } : m))
         );
@@ -459,7 +505,11 @@ export default function useDM() {
         const lastMsg = validMsgs[validMsgs.length - 1];
         const afterQuery = lastMsg?.id ? `?after=${lastMsg.id}` : '';
         const { data } = await api.get(`/dm/${activeDmId}/messages${afterQuery}`);
-        const incoming: Message[] = data.messages || [];
+        let incoming: Message[] = data.messages || [];
+        if (isEncryptedDM(currentDM) && incoming.length > 0) {
+          await ensureDmKey(activeDmId);
+          incoming = await decryptDmMessages(activeDmId, incoming);
+        }
 
         if (incoming.length > 0) {
           setDmMessages((prev) => {
