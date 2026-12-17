@@ -1249,7 +1249,15 @@ export default function useChat() {
       const res = await api.get(`/rooms/${currentRoom.id}/messages?before=${oldestId}&limit=50`);
       const older = res.data.messages || [];
       if (older.length > 0) {
-        setMessages((prev) => [...older, ...prev]);
+        setMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const fresh = older.filter((m: Message) => !existingIds.has(m.id));
+          return fresh.length > 0 ? [...fresh, ...prev] : prev;
+        });
+        // Older pages of a private room arrive encrypted; decrypt them like the first page.
+        if (getRoomKey(currentRoom.id)) {
+          decryptLoadedMessages(currentRoom.id, older);
+        }
       }
     } catch (err) {
       console.error('Failed to load older messages:', err);
