@@ -19,6 +19,8 @@ interface InviteInfo {
   uses: number;
   requiresApproval: boolean;
   status?: 'ok' | 'expired' | 'exhausted';
+  /** False when a member may only see and share the link. */
+  canManage?: boolean;
 }
 
 const EXPIRY_OPTIONS: Array<{ label: string; hours: number | null }> = [
@@ -156,7 +158,11 @@ export const WhatsAppInviteModal: React.FC<WhatsAppInviteModalProps> = ({ roomId
         <div className="py-4 space-y-4">
           {loading ? (
             <p className="text-xs text-[var(--wa-text-secondary,#8696a0)]">Loading…</p>
-          ) : showForm || !info?.inviteCode ? (
+          ) : info?.canManage === false && !info.inviteCode ? (
+            <p className="text-xs text-[var(--wa-text-secondary,#8696a0)] leading-relaxed">
+              There is no active invite link. Ask an admin to create one.
+            </p>
+          ) : (info?.canManage !== false && showForm) || !info?.inviteCode ? (
             <>
               <p className="text-xs text-[var(--wa-text-secondary,#8696a0)] leading-relaxed">
                 {info?.inviteCode
@@ -254,6 +260,11 @@ export const WhatsAppInviteModal: React.FC<WhatsAppInviteModalProps> = ({ roomId
               {error && <p className="text-xs text-red-400">{error}</p>}
 
               <div className="pt-2 border-t border-[var(--wa-border,rgba(255,255,255,0.1))] space-y-2">
+                {info.canManage === false && (
+                  <p className="text-[0.7rem] text-[var(--wa-text-secondary,#8696a0)]">
+                    Only admins can change or turn off this link.
+                  </p>
+                )}
                 <button
                   onClick={handleCopy}
                   className="w-full py-2.5 px-4 rounded-xl bg-[var(--wa-panel-header,#111b21)] hover:bg-[var(--wa-border,rgba(255,255,255,0.1))] text-xs font-medium text-left flex items-center gap-3 transition-colors"
@@ -261,6 +272,8 @@ export const WhatsAppInviteModal: React.FC<WhatsAppInviteModalProps> = ({ roomId
                   <Copy size={15} className="text-[var(--wa-text-secondary,#8696a0)]" />
                   <span>Copy link to clipboard</span>
                 </button>
+                {info.canManage !== false && (
+                  <>
                 <button
                   onClick={() => setShowForm(true)}
                   className="w-full py-2.5 px-4 rounded-xl bg-[var(--wa-panel-header,#111b21)] hover:bg-[var(--wa-border,rgba(255,255,255,0.1))] text-xs font-medium text-left flex items-center gap-3 transition-colors"
@@ -276,6 +289,8 @@ export const WhatsAppInviteModal: React.FC<WhatsAppInviteModalProps> = ({ roomId
                   <Ban size={15} />
                   <span>{busy ? 'Turning off…' : 'Turn off invite link'}</span>
                 </button>
+                  </>
+                )}
               </div>
             </>
           )}

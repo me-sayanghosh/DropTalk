@@ -1,6 +1,7 @@
 // DropTalk TypeScript Domain Models & Interfaces
 
 export type RoomType = 'public' | 'private' | 'ephemeral';
+export type GroupPermissionKey = 'pinMessages' | 'sendMedia' | 'editInfo' | 'shareInvite';
 
 export type UserRole = 'owner' | 'moderator' | 'member';
 
@@ -93,6 +94,8 @@ export interface Room {
   groupIcon?: string;
   groupDescription?: string;
   onlyAdminsCanMessage?: boolean;
+  /** What non-admin members may do in this group. */
+  permissions?: Partial<Record<GroupPermissionKey, 'everyone' | 'admins'>>;
   inviteCode?: string;
   keyEpoch?: number;
   members?: RoomMember[];

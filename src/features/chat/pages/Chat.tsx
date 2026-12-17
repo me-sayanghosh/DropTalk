@@ -335,6 +335,36 @@ export default function Chat() {
     await forwardMessage(target, message);
   };
 
+  // What the admins of this group let members do. The server enforces it; this only keeps
+  // buttons that would be refused out of the way.
+  const myRole = members.find((m) => m.user === user?.id)?.role;
+  const iAmAdmin = myRole === 'owner' || myRole === 'moderator';
+  const memberMay = (key: 'pinMessages' | 'sendMedia', fallback: 'everyone' | 'admins' = 'everyone') =>
+    !currentRoom || currentDM || iAmAdmin || (currentRoom.permissions?.[key] ?? fallback) === 'everyone';
+  const canPin = memberMay('pinMessages');
+  const canSendMedia = memberMay('sendMedia');
+
+  const handleUploadFile = async (f: File) => {
+    if (!canSendMedia) {
+      showToast?.({
+        title: 'Not allowed',
+        message: 'Only admins can send files and voice notes in this group.',
+        type: 'error',
+      });
+      return null;
+    }
+    return uploadAttachment(
+      f,
+      currentDM
+        ? isEncryptedDM(currentDM)
+          ? getEntityId(currentDM)
+          : null
+        : currentRoom?.type === 'private'
+          ? currentRoom.id
+          : null,
+    );
+  };
+
   const handleStartCall = (
     toUserId: string | null,
     roomId: string | null,
@@ -437,19 +467,7 @@ export default function Chat() {
               };
             });
           }}
-          onUploadFile={(f) =>
-            // Files shared in a private room are encrypted in the browser first.
-            uploadAttachment(
-              f,
-              currentDM
-                ? isEncryptedDM(currentDM)
-                  ? getEntityId(currentDM)
-                  : null
-                : currentRoom?.type === 'private'
-                  ? currentRoom.id
-                  : null,
-            )
-          }
+          onUploadFile={handleUploadFile}
         />
 
         {/* Global Modals & Overlays */}
@@ -878,8 +896,8 @@ export default function Chat() {
                             membersMap={membersMap}
                             onDMUser={handleDMUser}
                             onEdit={editMessage}
-                            onPin={pinMessage}
-                            onUnpin={unpinMessage}
+                            onPin={canPin ? pinMessage : undefined}
+                            onUnpin={canPin ? unpinMessage : undefined}
                             onOpenForward={setForwardMsg}
                             pinnedMessages={currentRoom.pinnedMessages || []}
                           />

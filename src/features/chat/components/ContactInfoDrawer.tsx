@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { Clock, Link2, Lock } from 'lucide-react';
-import { Room, User } from '../../../types';
+import { GroupPermissionKey, Room, User } from '../../../types';
 
 interface ContactInfoDrawerProps {
   room?: Room | null;
@@ -11,12 +11,26 @@ interface ContactInfoDrawerProps {
   onClose: () => void;
   onUpdateDisappearingTimer?: (timer: 'off' | '24h' | '7d' | '90d') => void;
   onToggleAdminOnly?: (enabled: boolean) => void;
+  onChangePermission?: (key: GroupPermissionKey, level: 'everyone' | 'admins') => void;
   onBlockUser?: (userId: string) => void;
   onUnblockUser?: (userId: string) => void;
   isBlocked?: boolean;
   onLeaveRoom?: () => void;
   onInviteLinkClick?: () => void;
 }
+
+const MEMBER_PERMISSIONS: Array<{
+  key: GroupPermissionKey;
+  label: string;
+  hint: string;
+  /** What a group with nothing stored behaves like. */
+  legacy: 'everyone' | 'admins';
+}> = [
+  { key: 'pinMessages', label: 'Pin messages', hint: 'Pin and unpin messages for the group', legacy: 'everyone' },
+  { key: 'sendMedia', label: 'Send files and voice notes', hint: 'Attachments, voice notes and locations', legacy: 'everyone' },
+  { key: 'editInfo', label: 'Edit group info', hint: 'Change the name, topic and icon', legacy: 'admins' },
+  { key: 'shareInvite', label: 'See the invite link', hint: 'Copy and share the link (admins still manage it)', legacy: 'admins' },
+];
 
 export const ContactInfoDrawer: React.FC<ContactInfoDrawerProps> = ({
   room,
@@ -25,6 +39,7 @@ export const ContactInfoDrawer: React.FC<ContactInfoDrawerProps> = ({
   onClose,
   onUpdateDisappearingTimer,
   onToggleAdminOnly,
+  onChangePermission,
   onBlockUser,
   onUnblockUser,
   isBlocked = false,
@@ -141,8 +156,32 @@ export const ContactInfoDrawer: React.FC<ContactInfoDrawerProps> = ({
           </div>
         )}
 
+        {/* What members may do */}
+        {isGroup && isAdmin && onChangePermission && (
+          <div className="p-3 bg-[var(--wa-panel-header)] rounded-lg space-y-3">
+            <div className="text-xs font-semibold text-[var(--wa-text-secondary)] uppercase">Members can</div>
+            {MEMBER_PERMISSIONS.map(({ key, label, hint, legacy }) => {
+              const level = room?.permissions?.[key] ?? legacy;
+              return (
+                <label key={key} className="flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="flex flex-col">
+                    <span className="font-semibold text-sm text-[var(--wa-text-primary)]">{label}</span>
+                    <span className="text-xs text-[var(--wa-text-secondary)]">{hint}</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={level === 'everyone'}
+                    onChange={(e) => onChangePermission(key, e.target.checked ? 'everyone' : 'admins')}
+                    className="w-5 h-5 accent-[var(--wa-green-primary)] cursor-pointer flex-shrink-0"
+                  />
+                </label>
+              );
+            })}
+          </div>
+        )}
+
         {/* Group Invite Link */}
-        {isGroup && onInviteLinkClick && (
+        {isGroup && onInviteLinkClick && (isAdmin || room?.permissions?.shareInvite === 'everyone') && (
           <button
             onClick={onInviteLinkClick}
             className="w-full p-3 bg-[var(--wa-panel-header)] rounded-lg flex items-center gap-3 text-sm text-[var(--wa-text-primary)] hover:bg-[var(--wa-border)] transition-colors"

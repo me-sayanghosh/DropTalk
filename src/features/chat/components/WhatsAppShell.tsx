@@ -130,7 +130,14 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
 
   const [roomOverrides, setRoomOverrides] = useState<
-    Record<string, { disappearingTimer?: Room['disappearingTimer']; onlyAdminsCanMessage?: boolean }>
+    Record<
+      string,
+      {
+        disappearingTimer?: Room['disappearingTimer'];
+        onlyAdminsCanMessage?: boolean;
+        permissions?: Room['permissions'];
+      }
+    >
   >({});
   const [activeSocket, setActiveSocket] = useState<Socket | null>(() => getSocket());
 
@@ -141,6 +148,29 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
     setActiveSocket(getSocket());
     return unsubscribe;
   }, []);
+
+  // Other admins changing the rules should show up for everyone without a reload.
+  useEffect(() => {
+    if (!activeSocket) return;
+    const onPermissionsUpdated = (data: {
+      roomId: string;
+      onlyAdminsCanMessage?: boolean;
+      permissions?: Room['permissions'];
+    }) => {
+      setRoomOverrides((prev) => ({
+        ...prev,
+        [data.roomId]: {
+          ...prev[data.roomId],
+          onlyAdminsCanMessage: data.onlyAdminsCanMessage,
+          permissions: data.permissions,
+        },
+      }));
+    };
+    activeSocket.on('room:permissions-updated', onPermissionsUpdated);
+    return () => {
+      activeSocket.off('room:permissions-updated', onPermissionsUpdated);
+    };
+  }, [activeSocket]);
 
   const effectiveActiveRoom = useMemo(() => {
     if (!activeRoom) return null;
@@ -552,6 +582,21 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
                 }
               }}
               onInviteLinkClick={() => setShowInviteModal(true)}
+              onChangePermission={async (key, level) => {
+                if (!effectiveActiveRoom?.id) return;
+                const roomId = effectiveActiveRoom.id;
+                try {
+                  const res = await api.put<{ room?: Room }>(`/rooms/${roomId}/permissions`, {
+                    permissions: { [key]: level },
+                  });
+                  setRoomOverrides((prev) => ({
+                    ...prev,
+                    [roomId]: { ...prev[roomId], permissions: res.data.room?.permissions },
+                  }));
+                } catch (err: unknown) {
+                  showToast(getErrorText(err, 'Failed to update group permissions'), 'error');
+                }
+              }}
               onUpdateDisappearingTimer={async (timer) => {
                 const roomId = effectiveActiveDM?.id || effectiveActiveRoom?.id;
                 if (!roomId) return;

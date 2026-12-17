@@ -646,6 +646,27 @@ export default function useChat() {
       }
     };
 
+    const onPermissionsUpdated = ({
+      roomId,
+      onlyAdminsCanMessage,
+      permissions,
+    }: {
+      roomId: string;
+      onlyAdminsCanMessage?: boolean;
+      permissions?: Room['permissions'];
+    }) => {
+      const patch = (r: Room): Room =>
+        r.id === roomId
+          ? {
+              ...r,
+              ...(onlyAdminsCanMessage !== undefined ? { onlyAdminsCanMessage } : {}),
+              ...(permissions ? { permissions } : {}),
+            }
+          : r;
+      setRooms((prev) => prev.map(patch));
+      setCurrentRoom((prev) => (prev ? patch(prev) : prev));
+    };
+
     const onRoomKicked = ({ roomId }: { roomId: string }) => {
       if (roomId === currentRoomRef.current) {
         setCurrentRoom(null);
@@ -793,6 +814,7 @@ export default function useChat() {
     socket.on('message:reaction', onMessageReaction);
     socket.on('room:user-kicked', onRoomUserKicked);
     socket.on('room:kicked', onRoomKicked);
+    socket.on('room:permissions-updated', onPermissionsUpdated);
     socket.on('user:typing', onUserTyping);
     socket.on('user:stopped-typing', onUserStoppedTyping);
     socket.on('message:delivered', onMessageDelivered);
@@ -819,6 +841,7 @@ export default function useChat() {
       socket.off('message:reaction', onMessageReaction);
       socket.off('room:user-kicked', onRoomUserKicked);
       socket.off('room:kicked', onRoomKicked);
+      socket.off('room:permissions-updated', onPermissionsUpdated);
       socket.off('user:typing', onUserTyping);
       socket.off('user:stopped-typing', onUserStoppedTyping);
       socket.off('message:delivered', onMessageDelivered);
