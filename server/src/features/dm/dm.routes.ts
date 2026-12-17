@@ -153,12 +153,19 @@ router.post('/send', async (req, res) => {
       message: payload,
     });
 
-    io?.to(`user:${toUserId}`).emit('dm:new-request', {
-      roomId: room._id.toString(),
-      fromUserId,
-      fromUsername: req.user.username,
-      toUserId,
-    });
+    if (room.dmStatus === 'pending') {
+      io?.to(`user:${toUserId}`).emit('dm:new-request', {
+        roomId: room._id.toString(),
+        fromUserId,
+        fromUsername: req.user.username,
+        toUserId,
+      });
+    } else {
+      // Established conversation: deliver as a normal message, not a new request.
+      io?.to(`user:${toUserId}`)
+        .except(room._id.toString())
+        .emit('message:new', { roomId: room._id.toString(), message: payload });
+    }
 
     createNotification({
       userId: toUserId,
@@ -486,7 +493,7 @@ router.post('/:roomId/messages', async (req, res) => {
 
     if (partnerMember) {
       const partnerId = partnerMember.user.toString();
-      io?.to(`user:${partnerId}`).emit('message:new', { roomId: roomIdStr, message: payload });
+      io?.to(`user:${partnerId}`).except(roomIdStr).emit('message:new', { roomId: roomIdStr, message: payload });
 
       createNotification({
         userId: partnerId,

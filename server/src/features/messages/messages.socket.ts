@@ -209,7 +209,7 @@ export function registerMessageHandlers(
         const mentionIdStrings = new Set(mentionIds.map((id) => id.toString()));
 
         for (const memberId of memberIds) {
-          io.to(`user:${memberId}`).emit('message:new', { roomId: targetRoomId, message: payload });
+          io.to(`user:${memberId}`).except(targetRoomId).emit('message:new', { roomId: targetRoomId, message: payload });
           if (mentionIdStrings.has(memberId)) continue;
 
           createNotification({
