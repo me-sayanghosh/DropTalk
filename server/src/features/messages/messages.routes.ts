@@ -10,7 +10,7 @@ import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { createNotification } from '../notifications/notifications.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 import { parseMentions, resolveMentionIds } from './mentions';
-import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, sanitizeAttachments } from './messageRules';
+import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, previewForRoom, sanitizeAttachments } from './messageRules';
 
 const router = Router();
 
@@ -392,7 +392,7 @@ router.post('/:roomId/messages', async (req, res) => {
           actorId: req.user.id,
           type: room.isDM ? 'dm' : 'channel',
           title: room.isDM ? `New DM from @${req.user.username}` : `#${room.name}: @${req.user.username}`,
-          message: trimmedText ? trimmedText.substring(0, 100) : 'Sent an attachment',
+          message: previewForRoom(room, trimmedText),
           link: '/chat',
           roomId,
           messageId: msg._id,
@@ -405,7 +405,7 @@ router.post('/:roomId/messages', async (req, res) => {
         roomId,
         messageId: msg._id.toString(),
         fromUsername: req.user.username,
-        text: trimmedText.substring(0, 120),
+        text: previewForRoom(room, trimmedText, 120, ''),
         roomName: room.name,
       });
       createNotification({
@@ -413,7 +413,7 @@ router.post('/:roomId/messages', async (req, res) => {
         actorId: req.user.id,
         type: 'mention',
         title: `@${req.user.username} mentioned you in #${room.name}`,
-        message: trimmedText.substring(0, 100),
+        message: previewForRoom(room, trimmedText, 100, ''),
         link: '/chat',
         roomId,
         messageId: msg._id,
@@ -600,12 +600,13 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
     getIO()?.to(roomId).emit('message:reaction', { roomId, messageId, reactions: formattedReactions });
 
     if (isAdded && message.sender.toString() !== req.user.id) {
+      const reactedRoom = await Room.findById(roomId).select('type').lean();
       createNotification({
         userId: message.sender.toString(),
         actorId: req.user.id,
         type: 'reaction',
         title: `@${req.user.username} reacted with ${cleanEmoji}`,
-        message: message.text ? message.text.substring(0, 100) : 'Reacted to your message',
+        message: previewForRoom(reactedRoom || {}, message.text, 100, 'Reacted to your message'),
         link: '/chat',
         roomId,
         messageId: message._id.toString(),

@@ -3,6 +3,24 @@ import { User } from '../auth/user.model';
 export const MAX_MESSAGE_LENGTH = 4000;
 export const MAX_EMOJI_LENGTH = 32;
 
+export const ENCRYPTED_PREVIEW = 'Encrypted message';
+
+/**
+ * Text that is safe to put in notifications and previews. In a private room `text` is
+ * ciphertext the server cannot read, so it is replaced with a placeholder instead of
+ * being stored in the notification (where it would show as gibberish and linger).
+ */
+export function previewForRoom(
+  room: { type?: string | null },
+  text: string | null | undefined,
+  max = 100,
+  emptyFallback = 'Sent an attachment',
+): string {
+  if (!text) return emptyFallback;
+  if (room.type === 'private') return ENCRYPTED_PREVIEW;
+  return text.substring(0, max);
+}
+
 // Shared by the REST and Socket.IO send paths so slow mode cannot be bypassed
 // by alternating transports.
 const slowModeLastSent = new Map<string, number>();

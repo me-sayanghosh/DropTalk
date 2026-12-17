@@ -9,7 +9,7 @@ import { createNotification } from '../notifications/notifications.service';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
 import { parseMentions, resolveMentionIds } from './mentions';
-import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, getDMBlockError, sanitizeAttachments } from './messageRules';
+import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, previewForRoom, getDMBlockError, sanitizeAttachments } from './messageRules';
 
 type AckFn = (payload: Record<string, unknown>) => void;
 
@@ -217,7 +217,7 @@ export function registerMessageHandlers(
             actorId: socket.user.id,
             type: room.isDM ? 'dm' : 'channel',
             title: room.isDM ? `New DM from @${socket.user.username}` : `#${room.name}: @${socket.user.username}`,
-            message: trimmedText ? trimmedText.substring(0, 100) : 'Sent an attachment',
+            message: previewForRoom(room, trimmedText),
             link: '/chat',
             roomId: targetRoomId,
             messageId: msg._id,
@@ -229,7 +229,7 @@ export function registerMessageHandlers(
             roomId: targetRoomId,
             messageId: msg._id.toString(),
             fromUsername: socket.user.username,
-            text: trimmedText.substring(0, 120),
+            text: previewForRoom(room, trimmedText, 120, ''),
             roomName: room.name,
           });
 
@@ -238,7 +238,7 @@ export function registerMessageHandlers(
             actorId: socket.user.id,
             type: 'mention',
             title: `@${socket.user.username} mentioned you in #${room.name}`,
-            message: trimmedText.substring(0, 100),
+            message: previewForRoom(room, trimmedText, 100, ''),
             link: '/chat',
             roomId: targetRoomId,
             messageId: msg._id,
@@ -524,12 +524,13 @@ export function registerMessageHandlers(
       io.to(roomId).emit('message:reaction', { roomId, messageId, reactions });
 
       if (isAdded && msg.sender.toString() !== socket.user.id) {
+        const reactedRoom = await Room.findById(roomId).select('type').lean();
         createNotification({
           userId: msg.sender.toString(),
           actorId: socket.user.id,
           type: 'reaction',
           title: `@${socket.user.username} reacted with ${emoji}`,
-          message: msg.text ? msg.text.substring(0, 100) : 'Reacted to your message',
+          message: previewForRoom(reactedRoom || {}, msg.text, 100, 'Reacted to your message'),
           link: '/chat',
           roomId,
           messageId: msg._id.toString(),

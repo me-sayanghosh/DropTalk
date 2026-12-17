@@ -87,6 +87,8 @@ function extractMessageSenderId(m: Message): string | null {
   return typeof m.sender === 'string' ? m.sender : null;
 }
 
+const ENCRYPTED_PREVIEW = 'Encrypted message';
+
 interface KeyRequestResponse {
   ok?: boolean;
   hasKey?: boolean;
@@ -469,12 +471,22 @@ export default function useChat() {
     const onMessageNew = ({ roomId, message }: { roomId: string; message: Message }) => {
       const senderId = extractMessageSenderId(message);
       const isMine = senderId === userRef.current?.id;
+      // In a private room message.text is ciphertext: never show it in OS notifications
+      // or room previews, and don't put decrypted text on the OS notification either.
+      const isEncryptedRoom = roomsRef.current.find((r) => r.id === roomId)?.type === 'private';
+      const previewText = message.text
+        ? isEncryptedRoom
+          ? ENCRYPTED_PREVIEW
+          : message.text
+        : message.attachments?.length
+          ? 'Sent an attachment'
+          : '';
 
       if (!isMine) {
         playNotificationSound();
         const username = typeof message.sender === 'object' ? message.sender.username : message.senderUsername;
         showDesktopNotification(username ? `@${username}` : 'New message', {
-          body: message.text || 'Sent an attachment',
+          body: previewText || 'Sent an attachment',
         });
         // Acknowledge receipt to server -> marks delivered (double grey tick)
         if (message.id) {
@@ -490,7 +502,7 @@ export default function useChat() {
                 ...r,
                 lastMessage: {
                   ...message,
-                  text: message.text || (message.attachments?.length ? 'Sent an attachment' : ''),
+                  text: previewText,
                   senderUsername: (typeof message.sender === 'object' ? message.sender.username : message.senderUsername) || 'User',
                   createdAt: message.createdAt || new Date().toISOString(),
                 },

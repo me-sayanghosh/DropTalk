@@ -102,3 +102,27 @@ describe('mention resolution', () => {
     expect(await Notification.countDocuments({ user: member._id, type: 'mention' })).toBe(1);
   });
 });
+
+describe('notifications in private rooms', () => {
+  test('never store ciphertext in the notification, public rooms keep the snippet', async () => {
+    const sender = await User.create({ username: 'np_sender', email: 'nps@test.com' });
+    const member = await User.create({ username: 'np_member', email: 'npm@test.com' });
+    const members = [
+      { user: sender._id, role: 'owner' },
+      { user: member._id, role: 'member' },
+    ];
+    const priv = await Room.create({ name: 'np-private', createdBy: sender._id, type: 'private', members });
+    const pub = await Room.create({ name: 'np-public', createdBy: sender._id, type: 'public', members });
+
+    const cipher = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v';
+    expect((await post(`/api/rooms/${priv._id}/messages`, makeToken(sender), { text: cipher })).status).toBe(201);
+    expect((await post(`/api/rooms/${pub._id}/messages`, makeToken(sender), { text: 'plain hello' })).status).toBe(201);
+    await new Promise((r) => setTimeout(r, 200));
+
+    const privNote = await Notification.findOne({ user: member._id, roomId: priv._id.toString() });
+    expect(privNote!.message).toBe('Encrypted message');
+    expect(privNote!.message).not.toContain(cipher.slice(0, 10));
+    const pubNote = await Notification.findOne({ user: member._id, roomId: pub._id.toString() });
+    expect(pubNote!.message).toBe('plain hello');
+  });
+});

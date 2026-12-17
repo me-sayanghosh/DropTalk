@@ -9,6 +9,7 @@ import { Message } from '../messages/message.model';
 import { getIO, kickUserFromRoomSockets } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
+import { previewForRoom } from '../messages/messageRules';
 import { announceKeyRotationNeeded, bumpKeyEpoch, currentKeyEpoch } from '../keys/keyRotation';
 
 const router = Router();
@@ -127,7 +128,7 @@ router.get('/', async (req, res) => {
             .lean();
           if (lastMsg) {
             lastMessage = {
-              text: lastMsg.text || (lastMsg.attachments?.length ? 'Sent an attachment' : ''),
+              text: previewForRoom(r, lastMsg.text, Infinity, lastMsg.attachments?.length ? 'Sent an attachment' : ''),
               senderUsername: lastMsg.sender?.username || 'User',
               createdAt: lastMsg.createdAt,
             };
