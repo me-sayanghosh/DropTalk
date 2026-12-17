@@ -818,6 +818,7 @@ router.delete('/delete-account', requireAuth, async (req, res) => {
     const { Room } = await import('../rooms/room.model');
     const { Message } = await import('../messages/message.model');
     const { Notification } = await import('../notifications/notification.model');
+    const { Status } = await import('../status/status.model');
 
     const dmRooms = await Room.find({ isDM: true, 'members.user': userObjectId }).select('_id').lean();
     const dmRoomIds = dmRooms.map((r) => r._id);
@@ -860,6 +861,11 @@ router.delete('/delete-account', requireAuth, async (req, res) => {
     await Notification.deleteMany({
       $or: [{ user: userObjectId }, { actor: userObjectId }],
     });
+
+    // Remove the user's statuses and their view records; otherwise orphaned
+    // statuses with no author kept appearing in everyone's status feed.
+    await Status.deleteMany({ user: userObjectId });
+    await Status.updateMany({ 'viewers.user': userObjectId }, { $pull: { viewers: { user: userObjectId } } });
 
     await User.updateMany(
       { 'privacySettings.blockedUsers': userObjectId },
