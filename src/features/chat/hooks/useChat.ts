@@ -574,9 +574,14 @@ export default function useChat() {
         if (userId === userRef.current?.id) {
           setLastSeenMessage(roomId, lastReadMessageId);
         } else {
+          // Only messages up to the reader's last-read message are read; marking every
+          // message of mine as read showed blue ticks for messages they had not seen.
+          // (ObjectIds are fixed-width hex, so string comparison orders them.)
           setMessages((prev) =>
             prev.map((m) =>
-              extractMessageSenderId(m) === userRef.current?.id
+              extractMessageSenderId(m) === userRef.current?.id &&
+              !m.id.startsWith('temp-') &&
+              (!lastReadMessageId || m.id <= lastReadMessageId)
                 ? { ...m, deliveryStatus: 'read', status: 'read' }
                 : m,
             ),
