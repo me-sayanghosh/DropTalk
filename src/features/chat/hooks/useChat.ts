@@ -32,6 +32,7 @@ import {
 import { toWireAttachment } from '../../../shared/utils/attachmentCrypto';
 import { loadMemberIdentities, publishIdentityKey } from '../../../shared/utils/safetyNumber';
 import { startDM } from '../../../shared/utils/dmCrypto';
+import { extractMentionIds } from '../../../shared/utils/mentionIds';
 import { cacheManager } from '../../../shared/utils/cacheManager';
 import type {
   Room,
@@ -1031,6 +1032,11 @@ export default function useChat() {
   ) {
     if (!currentRoom) return;
     let textToSend = text || '';
+    // Read before encryption: the server can't see @names in ciphertext.
+    const mentionIds =
+      currentRoom.type === 'private'
+        ? extractMentionIds(textToSend, membersRef.current, userRef.current?.id)
+        : [];
 
     if (currentRoom.type === 'private' && textToSend) {
       // Never fall back to plaintext in an end-to-end encrypted room: if the room
@@ -1063,6 +1069,7 @@ export default function useChat() {
       voiceDuration: voiceMeta?.voiceDuration || 0,
       voiceWaveform: voiceMeta?.voiceWaveform || [],
       ...(replyTo?.id ? { replyTo: replyTo.id } : {}),
+      ...(mentionIds.length > 0 ? { mentions: mentionIds } : {}),
     };
     const socket = getSocket();
     if (socket && socket.connected) {

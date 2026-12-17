@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { api } from '../../../shared/utils/api';
 import { formatMessageTime } from '../../../shared/utils/dateUtils';
+import { decryptRoomText, getRoomKey } from '../../../shared/utils/crypto';
 import type { Message } from '../../../types';
 
 interface MessageSearchModalProps {
@@ -8,6 +9,48 @@ interface MessageSearchModalProps {
   isOpen: boolean;
   onClose: () => void;
   onJumpToMessage: (messageId: string) => void;
+}
+
+const HISTORY_PAGE = 100;
+const HISTORY_MAX_PAGES = 10;
+
+/**
+ * Encrypted rooms cannot be searched on the server, which only holds ciphertext. Pull the
+ * recent history, decrypt it here and match locally. Capped, so very old messages are
+ * not searchable.
+ */
+async function searchEncryptedHistory(roomId: string, query: string, cache: Map<string, Message[]>): Promise<Message[]> {
+  let history = cache.get(roomId);
+  if (!history) {
+    history = [];
+    let before = '';
+    for (let page = 0; page < HISTORY_MAX_PAGES; page++) {
+      const res = await api.get<{ messages?: Message[] }>(
+        `/rooms/${roomId}/messages?limit=${HISTORY_PAGE}${before ? `&before=${before}` : ''}`,
+      );
+      const batch = res.data.messages || [];
+      if (batch.length === 0) break;
+      const decrypted = await Promise.all(
+        batch.map(async (m) => {
+          if (m.deleted || !m.text || !getRoomKey(roomId)) return m;
+          try {
+            return { ...m, text: await decryptRoomText(roomId, m.text) };
+          } catch {
+            return { ...m, text: '' };
+          }
+        }),
+      );
+      history.push(...decrypted);
+      before = batch[0].id;
+      if (batch.length < HISTORY_PAGE) break;
+    }
+    cache.set(roomId, history);
+  }
+  const needle = query.toLowerCase();
+  return history
+    .filter((m) => !m.deleted && m.text && m.text.toLowerCase().includes(needle))
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+    .slice(0, 30);
 }
 
 export default function MessageSearchModal({
@@ -20,6 +63,17 @@ export default function MessageSearchModal({
   const [results, setResults] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Decrypted history for encrypted rooms, kept only while this modal is mounted.
+  const historyCacheRef = useRef<Map<string, Message[]>>(new Map());
+
+  useEffect(() => {
+    const cache = historyCacheRef.current;
+    return () => cache.clear();
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) historyCacheRef.current.clear();
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen || !roomId) return;
@@ -34,10 +88,14 @@ export default function MessageSearchModal({
     setLoading(true);
     searchTimeoutRef.current = setTimeout(async () => {
       try {
-        const res = await api.get<{ messages?: Message[] }>(
+        const res = await api.get<{ messages?: Message[]; encrypted?: boolean }>(
           `/rooms/${roomId}/messages/search?q=${encodeURIComponent(query.trim())}`,
         );
-        setResults(res.data.messages || []);
+        if (res.data.encrypted) {
+          setResults(await searchEncryptedHistory(roomId, query.trim(), historyCacheRef.current));
+        } else {
+          setResults(res.data.messages || []);
+        }
       } catch (err) {
         console.error('Search error:', err);
       } finally {

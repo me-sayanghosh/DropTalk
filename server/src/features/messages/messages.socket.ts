@@ -9,7 +9,7 @@ import { attachmentUrls, purgeUploadsInBackground } from '../upload/uploadCleanu
 import { createNotification } from '../notifications/notifications.service';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
-import { parseMentions, resolveMentionIds } from './mentions';
+import { mentionsForMessage } from './mentions';
 import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, attachmentRoomError, consumeSlowMode, previewForRoom, getDMBlockError, sanitizeAttachments } from './messageRules';
 
 type AckFn = (payload: Record<string, unknown>) => void;
@@ -53,6 +53,7 @@ export function registerMessageHandlers(
         forwardedCount = 0,
         location = null,
         caption = '',
+        mentions: requestedMentions,
       }: Record<string, unknown>,
       ack?: AckFn,
     ) => {
@@ -167,11 +168,7 @@ export function registerMessageHandlers(
 
         await removeTyping(targetRoomId, socket.user.id);
 
-        const mentionIds = await resolveMentionIds(
-          parseMentions(trimmedText),
-          socket.user.id,
-          (room.members || []).map((m) => m.user),
-        );
+        const mentionIds = await mentionsForMessage(room, trimmedText, requestedMentions, socket.user.id);
         const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
         const expiresAt = timerMs ? new Date(Date.now() + timerMs) : null;
         const loc = location && typeof location === 'object' ? (location as { latitude?: number }) : null;

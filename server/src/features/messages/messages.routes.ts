@@ -9,7 +9,8 @@ import { getIO } from '../../shared/socket/index';
 import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { createNotification } from '../notifications/notifications.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
-import { parseMentions, resolveMentionIds } from './mentions';
+import { mentionsForMessage } from './mentions';
+import { isEncryptedRoom } from '../rooms/encryption';
 import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, attachmentRoomError, consumeSlowMode, previewForRoom, sanitizeAttachments } from './messageRules';
 
 const router = Router();
@@ -198,6 +199,7 @@ router.post('/:roomId/messages', async (req, res) => {
       forwardedCount = 0,
       location = null,
       caption = '',
+      mentions: requestedMentions,
     } = req.body || {};
     const effectiveParent = parentMessage || req.body?.parentMessageId || null;
     const trimmedText = typeof text === 'string' ? text.trim() : '';
@@ -328,11 +330,7 @@ router.post('/:roomId/messages', async (req, res) => {
       validParent = parentStr;
     }
 
-    const mentionIds = await resolveMentionIds(
-      parseMentions(trimmedText),
-      req.user.id,
-      (room.members || []).map((m) => m.user),
-    );
+    const mentionIds = await mentionsForMessage(room, trimmedText, requestedMentions, req.user.id);
     const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
     const expiresAt = timerMs ? new Date(Date.now() + timerMs) : null;
 
@@ -723,6 +721,10 @@ router.get('/:roomId/messages/search', async (req, res) => {
 
     const room = await verifyRoomAccess(roomId, req.user.id, res);
     if (!room) return;
+
+    // The server only holds ciphertext for encrypted rooms, so matching text here would
+    // find nothing. The client downloads and searches the decrypted history instead.
+    if (isEncryptedRoom(room)) return res.json({ messages: [], encrypted: true });
 
     const messages = await Message.find({
       room: roomId,

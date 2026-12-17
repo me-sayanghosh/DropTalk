@@ -1,3 +1,4 @@
+import { isEncryptedRoom } from '../rooms/encryption';
 import { Router } from 'express';
 import mongoose from 'mongoose';
 import { requireAuth } from '../../shared/middleware/auth';
@@ -31,6 +32,11 @@ async function fetchMemberMessages(roomId: string, userId: string, limit: number
   if (!room) throw new HttpRouteError(404, 'room not found');
   if (!room.members.some((m) => m.user.toString() === userId)) {
     throw new HttpRouteError(403, 'not a member');
+  }
+  // The server only holds ciphertext here, which an AI summary could not read, and it
+  // would be sent to a third-party model.
+  if (isEncryptedRoom(room)) {
+    throw new HttpRouteError(400, 'AI features are not available in end-to-end encrypted chats');
   }
 
   return Message.find({

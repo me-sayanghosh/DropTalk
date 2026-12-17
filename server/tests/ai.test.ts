@@ -103,6 +103,20 @@ describe('AI Copilot Routes (/api/ai and /api/rooms)', () => {
     expect(res.body.summary).toBe('No messages to summarize yet.');
   });
 
+  test('AI features are refused in end-to-end encrypted rooms', async () => {
+    const token = makeToken(alice);
+    const priv: any = await Room.create({
+      name: 'ai-private-room',
+      createdBy: alice._id,
+      type: 'private',
+      members: [{ user: alice._id, role: 'owner' }],
+    });
+    await Message.create({ room: priv._id, sender: alice._id, text: 'Y2lwaGVydGV4dA==' });
+    const res = await request('POST', `/api/ai/${priv._id}/summarize`, token);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/encrypted/);
+  });
+
   test('POST /api/ai/:roomId/summarize generates conversation summary fallback', async () => {
     const token = makeToken(alice);
     await Message.create({ room: room._id, sender: alice._id, text: 'Let us deploy to production.' });

@@ -126,3 +126,74 @@ describe('notifications in private rooms', () => {
     expect(pubNote!.message).toBe('plain hello');
   });
 });
+
+describe('mentions and search in encrypted rooms', () => {
+  async function setup() {
+    const sender = await User.create({ username: `enc_s_${Date.now()}`, email: `encs${Date.now()}@test.com` });
+    const member = await User.create({ username: `enc_m_${Date.now()}`, email: `encm${Date.now()}@test.com` });
+    const outsider = await User.create({ username: `enc_o_${Date.now()}`, email: `enco${Date.now()}@test.com` });
+    const room = await Room.create({
+      name: `enc-room-${Date.now()}`,
+      createdBy: sender._id,
+      type: 'private',
+      members: [
+        { user: sender._id, role: 'owner' },
+        { user: member._id, role: 'member' },
+      ],
+    });
+    return { sender, member, outsider, room };
+  }
+
+  test('mentions come from the ids the client lists, limited to other members', async () => {
+    const { sender, member, outsider, room } = await setup();
+    const cipher = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v';
+    const res = await post(`/api/rooms/${room._id}/messages`, makeToken(sender), {
+      text: cipher,
+      mentions: [member._id.toString(), outsider._id.toString(), sender._id.toString(), 'not-an-id', member._id.toString()],
+    });
+    expect(res.status).toBe(201);
+    const msg = await Message.findById(res.body.message.id);
+    expect((msg!.mentions || []).map((id: any) => id.toString())).toEqual([member._id.toString()]);
+
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await Notification.countDocuments({ user: member._id, type: 'mention', roomId: room._id.toString() })).toBe(1);
+    expect(await Notification.countDocuments({ user: outsider._id, type: 'mention' })).toBe(0);
+  });
+
+  test('a client-supplied mention list is ignored in rooms that are not encrypted', async () => {
+    const { sender, member, room } = await setup();
+    const pub = await Room.create({
+      name: `enc-pub-${Date.now()}`,
+      createdBy: sender._id,
+      type: 'public',
+      members: room.members,
+    });
+    const res = await post(`/api/rooms/${pub._id}/messages`, makeToken(sender), {
+      text: 'no names here',
+      mentions: [member._id.toString()],
+    });
+    const msg = await Message.findById(res.body.message.id);
+    expect(msg!.mentions || []).toHaveLength(0);
+  });
+
+  test('server-side search tells the client to search locally instead of matching ciphertext', async () => {
+    const { sender, room } = await setup();
+    const get = (path: string, token: string): Promise<{ status: number; body: any }> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port, path, method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+          (res) => {
+            let raw = '';
+            res.on('data', (c) => (raw += c));
+            res.on('end', () => resolve({ status: res.statusCode || 500, body: JSON.parse(raw) }));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+    await post(`/api/rooms/${room._id}/messages`, makeToken(sender), { text: 'c2VjcmV0LXdvcmQtaGVyZQ==' });
+    const res = await get(`/api/rooms/${room._id}/messages/search?q=secret`, makeToken(sender));
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ messages: [], encrypted: true });
+  });
+});
