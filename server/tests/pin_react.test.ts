@@ -140,6 +140,11 @@ describe('Pinned Messages and Reactions API', () => {
     const r3 = await request('POST', `/api/rooms/${room._id}/messages/${msg._id}/react`, token1, { emoji: '👍' });
     expect(r3.status).toBe(200);
     expect(r3.body.reactions.find((r: any) => r.emoji === '👍')?.users.length).toBe(1);
+
+    // The last person removing it takes the reaction away entirely (no empty ghost)
+    const r4 = await request('POST', `/api/rooms/${room._id}/messages/${msg._id}/react`, token2, { emoji: '👍' });
+    expect(r4.body.reactions).toEqual([]);
+    expect((await Message.findById(msg._id))?.reactions).toHaveLength(0);
   });
 
   test('Concurrent reactions on the same message by multiple users in parallel', async () => {

@@ -586,9 +586,12 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
         if (reaction) {
           const userIdx = reaction.users.findIndex((u) => u.toString() === req.user.id);
           if (userIdx >= 0) {
-            reaction.users.splice(userIdx, 1);
-            if (reaction.users.length === 0) {
-              message.reactions.pull({ emoji: reaction.emoji });
+            // Removing the last person drops the whole reaction. Editing its users and
+            // pulling it in the same save conflict, which left an empty ghost behind.
+            if (reaction.users.length === 1) {
+              message.reactions.pull(reaction._id);
+            } else {
+              reaction.users.splice(userIdx, 1);
             }
           } else {
             reaction.users.push(userObjectId);

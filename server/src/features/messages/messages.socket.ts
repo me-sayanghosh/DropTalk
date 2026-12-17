@@ -516,9 +516,10 @@ export function registerMessageHandlers(
           if (reaction) {
             const userIdx = reaction.users.findIndex((u) => u.toString() === socket.user.id);
             if (userIdx >= 0) {
-              reaction.users.splice(userIdx, 1);
-              if (reaction.users.length === 0) {
-                msg.reactions.pull({ emoji: reaction.emoji });
+              if (reaction.users.length === 1) {
+                msg.reactions.pull(reaction._id);
+              } else {
+                reaction.users.splice(userIdx, 1);
               }
             } else {
               reaction.users.push(userObjectId);
