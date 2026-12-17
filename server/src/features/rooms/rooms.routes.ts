@@ -67,9 +67,23 @@ function handleError(res: Response, err: unknown) {
   return res.status(500).json({ error: getErrorMessage(err) });
 }
 
+// Private groups are invisible to everyone except their members and users who have
+// a pending join request (who already know the room exists).
+function visibleRoomsFilter(userId: string) {
+  return {
+    isDM: { $ne: true },
+    $or: [
+      { type: { $ne: 'private' } },
+      { 'members.user': userId },
+      { 'pendingRequests.user': userId },
+    ],
+  };
+}
+
 router.get('/', async (req, res) => {
   try {
-    let rooms = await Room.find({ isDM: { $ne: true } }).sort({ createdAt: 1 });
+    const visibleFilter = visibleRoomsFilter(req.user.id);
+    let rooms = await Room.find(visibleFilter).sort({ createdAt: 1 });
     if (rooms.length === 0 && req.user?.id) {
       for (const d of DEFAULT_ROOMS) {
         await Room.findOneAndUpdate(
@@ -85,7 +99,7 @@ router.get('/', async (req, res) => {
           { upsert: true },
         ).catch(() => {});
       }
-      rooms = await Room.find({ isDM: { $ne: true } }).sort({ createdAt: 1 });
+      rooms = await Room.find(visibleFilter).sort({ createdAt: 1 });
     }
 
     const membershipIds = new Set<string>();

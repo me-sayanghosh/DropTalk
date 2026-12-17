@@ -197,9 +197,25 @@ describe('Rooms API', () => {
 
     const listRes = await request('GET', '/api/rooms', outsiderToken);
     expect(listRes.status).toBe(200);
-    const listedPrivate = listRes.body.rooms.find((r: any) => r.id === privateRoom._id.toString());
-    expect(listedPrivate.inviteCode).toBeNull();
-    expect(listedPrivate.lastMessage).toBeNull();
+    // Private rooms are not listed at all for non-members
+    expect(listRes.body.rooms.find((r: any) => r.id === privateRoom._id.toString())).toBeUndefined();
+
+    // Members still see it, with the invite code
+    const ownerList = await request('GET', '/api/rooms', ownerToken);
+    const ownerListed = ownerList.body.rooms.find((r: any) => r.id === privateRoom._id.toString());
+    expect(ownerListed.inviteCode).toBe('SECRET123');
+
+    // A user with a pending join request still sees it, scrubbed
+    await Room.updateOne(
+      { _id: privateRoom._id },
+      { $push: { pendingRequests: { user: outsiderUser._id, requestedAt: new Date() } } },
+    );
+    const pendingList = await request('GET', '/api/rooms', outsiderToken);
+    const pendingListed = pendingList.body.rooms.find((r: any) => r.id === privateRoom._id.toString());
+    expect(pendingListed.inviteCode).toBeNull();
+    expect(pendingListed.lastMessage).toBeNull();
+    expect(pendingList.body.pending).toContain(privateRoom._id.toString());
+    await Room.updateOne({ _id: privateRoom._id }, { $set: { pendingRequests: [] } });
 
     const dmRoom = await Room.create({
       name: `dm-${ownerUser._id}-${memberUser._id}`,
