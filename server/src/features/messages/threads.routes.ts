@@ -7,6 +7,7 @@ import { requireAuth } from '../../shared/middleware/auth';
 import { getIO } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
+import { MAX_MESSAGE_LENGTH, consumeSlowMode } from './messageRules';
 
 const DISAPPEARING_MS: Record<string, number> = {
   '24h': 24 * 60 * 60 * 1000,
@@ -82,6 +83,9 @@ async function handlePostThreadReply(req: Request, res: Response) {
     if (!trimmed && (!attachments || attachments.length === 0)) {
       return res.status(400).json({ error: 'message text or attachment required' });
     }
+    if (trimmed.length > MAX_MESSAGE_LENGTH) {
+      return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
+    }
 
     const room = await checkRoomAccess(roomId, req.user.id, res);
     if (!room) return;
@@ -107,6 +111,15 @@ async function handlePostThreadReply(req: Request, res: Response) {
     const isAdmin = member?.role === 'owner' || member?.role === 'moderator';
     if (room.onlyAdminsCanMessage && !isAdmin) {
       return res.status(403).json({ error: 'Only admins can send messages in this group' });
+    }
+
+    if (room.slowMode > 0 && !isAdmin) {
+      const remainingSec = consumeSlowMode(roomId, req.user.id, room.slowMode);
+      if (remainingSec > 0) {
+        return res.status(429).json({
+          error: `Slow mode active. Please wait ${remainingSec} seconds before sending another message.`,
+        });
+      }
     }
 
     if (room.isDM) {

@@ -9,10 +9,9 @@ import { createNotification } from '../notifications/notifications.service';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
 import { parseMentions, resolveMentionIds } from './mentions';
+import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode, getDMBlockError } from './messageRules';
 
 type AckFn = (payload: Record<string, unknown>) => void;
-
-const slowModeMap = new Map<string, number>();
 
 const DISAPPEARING_MS: Record<string, number> = {
   '24h': 24 * 60 * 60 * 1000,
@@ -64,6 +63,9 @@ export function registerMessageHandlers(
         if (!targetRoomId || (!trimmedText && !location && !hasAttachments)) {
           throw new Error('roomId and message text or attachment required');
         }
+        if (trimmedText.length > MAX_MESSAGE_LENGTH) {
+          throw new Error(`message must be ${MAX_MESSAGE_LENGTH} characters or fewer`);
+        }
 
         const allowed = await checkSocketRateLimit(socket.user.id, 'message', { windowMs: 60000, max: 30 });
         if (!allowed) throw new Error('rate limit exceeded, slow down');
@@ -97,14 +99,10 @@ export function registerMessageHandlers(
         }
 
         if (room.slowMode > 0 && (!member || !isAdmin)) {
-          const slowKey = `${targetRoomId}:${socket.user.id}`;
-          const lastSent = slowModeMap.get(slowKey);
-          const now = Date.now();
-          if (lastSent && now - lastSent < room.slowMode * 1000) {
-            const remainingSec = Math.ceil((room.slowMode * 1000 - (now - lastSent)) / 1000);
+          const remainingSec = consumeSlowMode(targetRoomId, socket.user.id, room.slowMode);
+          if (remainingSec > 0) {
             throw new Error(`Slow mode active. Please wait ${remainingSec} seconds before sending another message.`);
           }
-          slowModeMap.set(slowKey, now);
         }
 
         if (room.isDM) {
@@ -341,8 +339,14 @@ export function registerMessageHandlers(
       ack?: AckFn,
     ) => {
       try {
-        if (!roomId || !parentMessageId || !text || !text.trim()) {
+        if (!roomId || !parentMessageId || typeof text !== 'string' || !text.trim()) {
           throw new Error('roomId, parentMessageId, and text required');
+        }
+        if (text.trim().length > MAX_MESSAGE_LENGTH) {
+          throw new Error(`message must be ${MAX_MESSAGE_LENGTH} characters or fewer`);
+        }
+        if (!mongoose.Types.ObjectId.isValid(roomId) || !mongoose.Types.ObjectId.isValid(parentMessageId)) {
+          throw new Error('invalid roomId or parentMessageId');
         }
 
         const allowed = await checkSocketRateLimit(socket.user.id, 'message', { windowMs: 60000, max: 30 });
@@ -367,7 +371,26 @@ export function registerMessageHandlers(
         }
         if (member.muted) throw new Error('you are muted in this room');
 
-        const parent = await Message.findOne({ _id: parentMessageId, room: roomId });
+        // Thread replies must obey the same posting rules as top-level messages.
+        const isAdminMember = member.role === 'owner' || member.role === 'moderator';
+        if (room.onlyAdminsCanMessage && !isAdminMember) {
+          throw new Error('Only admins can send messages in this group');
+        }
+        if (room.isDM) {
+          const partner = room.members.find((m) => m.user.toString() !== socket.user.id);
+          if (partner) {
+            const blockError = await getDMBlockError(socket.user.id, partner.user.toString());
+            if (blockError) throw new Error(blockError);
+          }
+        }
+        if (room.slowMode > 0 && !isAdminMember) {
+          const remainingSec = consumeSlowMode(roomId, socket.user.id, room.slowMode);
+          if (remainingSec > 0) {
+            throw new Error(`Slow mode active. Please wait ${remainingSec} seconds before sending another message.`);
+          }
+        }
+
+        const parent = await Message.findOne({ _id: parentMessageId, room: roomId, deleted: { $ne: true } });
         if (!parent) throw new Error('parent message not found');
 
         const existingPayload = await findIdempotentPayload(roomId, socket.user.id, clientMsgId);
@@ -431,7 +454,10 @@ export function registerMessageHandlers(
 
   socket.on('message:react', async ({ roomId, messageId, emoji }: { roomId: string; messageId: string; emoji: string }, ack?: AckFn) => {
     try {
-      if (!roomId || !messageId || !emoji) throw new Error('roomId, messageId, and emoji required');
+      if (!roomId || !messageId || typeof emoji !== 'string' || !emoji.trim()) {
+        throw new Error('roomId, messageId, and emoji required');
+      }
+      if (emoji.length > MAX_EMOJI_LENGTH) throw new Error('invalid emoji');
       if (!joined.has(roomId)) throw new Error('join the room first');
 
       const room = await Room.findById(roomId);
@@ -444,6 +470,7 @@ export function registerMessageHandlers(
 
       let msg = await Message.findOne({ _id: messageId, room: roomId });
       if (!msg) throw new Error('message not found');
+      if (msg.deleted) throw new Error('cannot react to a deleted message');
 
       const userObjectId = new mongoose.Types.ObjectId(socket.user.id);
       let isAdded = false;
@@ -517,7 +544,12 @@ export function registerMessageHandlers(
 
   socket.on('message:edit', async ({ roomId, messageId, text }: { roomId: string; messageId: string; text?: string }, ack?: AckFn) => {
     try {
-      if (!roomId || !messageId || !text?.trim()) throw new Error('roomId, messageId, and text required');
+      if (!roomId || !messageId || typeof text !== 'string' || !text.trim()) {
+        throw new Error('roomId, messageId, and text required');
+      }
+      if (text.trim().length > MAX_MESSAGE_LENGTH) {
+        throw new Error(`message must be ${MAX_MESSAGE_LENGTH} characters or fewer`);
+      }
       if (!joined.has(roomId)) throw new Error('join the room first');
 
       const room = await Room.findById(roomId);

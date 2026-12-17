@@ -8,6 +8,7 @@ import { getIO } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { createNotification } from '../notifications/notifications.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
+import { MAX_MESSAGE_LENGTH } from '../messages/messageRules';
 
 const router = Router();
 router.use(requireAuth);
@@ -74,6 +75,9 @@ router.post('/send', async (req, res) => {
 
     if (!toUserId || (!trimmedText && (!attachments || attachments.length === 0))) {
       return res.status(400).json({ error: 'toUserId and message text or attachment required' });
+    }
+    if (trimmedText.length > MAX_MESSAGE_LENGTH) {
+      return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
     if (!mongoose.Types.ObjectId.isValid(String(toUserId))) {
       return res.status(400).json({ error: 'Invalid recipient userId' });
@@ -341,7 +345,7 @@ router.get('/:roomId/messages', async (req, res) => {
       query._id = { $lt: new mongoose.Types.ObjectId(String(before)) };
     }
 
-    const cap = Math.min(parseInt(String(limit || ''), 10) || 50, 500);
+    const cap = Math.min(Math.max(parseInt(String(limit || ''), 10) || 50, 1), 500);
     let messages = await Message.find(query)
       .populate('sender', 'username profileImage')
       .sort({ _id: after ? 1 : -1 })
@@ -402,6 +406,9 @@ router.post('/:roomId/messages', async (req, res) => {
 
     if (!roomId || (!trimmedText && !location && (!attachments || attachments.length === 0))) {
       return res.status(400).json({ error: 'message text or attachment required' });
+    }
+    if (trimmedText.length > MAX_MESSAGE_LENGTH) {
+      return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
 
     const room = await Room.findOne({

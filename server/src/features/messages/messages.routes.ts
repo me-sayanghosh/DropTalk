@@ -10,9 +10,9 @@ import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { createNotification } from '../notifications/notifications.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 import { parseMentions, resolveMentionIds } from './mentions';
+import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, consumeSlowMode } from './messageRules';
 
 const router = Router();
-const slowModeMap = new Map<string, number>();
 
 const DISAPPEARING_MS: Record<string, number> = {
   '24h': 24 * 60 * 60 * 1000,
@@ -128,7 +128,7 @@ router.get('/:roomId/messages', async (req, res) => {
       query._id = { $lt: new mongoose.Types.ObjectId(beforeStr) };
     }
 
-    const cap = Math.min(parseInt(String(limit || ''), 10) || 50, 500);
+    const cap = Math.min(Math.max(parseInt(String(limit || ''), 10) || 50, 1), 500);
     let messages = await Message.find(query)
       .populate('sender', 'username profileImage')
       .sort({ _id: after ? 1 : -1 })
@@ -205,6 +205,9 @@ router.post('/:roomId/messages', async (req, res) => {
     if (!roomId || (!trimmedText && !location && (!attachments || attachments.length === 0))) {
       return res.status(400).json({ error: 'message text or attachment required' });
     }
+    if (trimmedText.length > MAX_MESSAGE_LENGTH) {
+      return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
+    }
 
     const allowed = await checkSocketRateLimit(req.user.id, 'message', { windowMs: 60000, max: 60 });
     if (!allowed) return res.status(429).json({ error: 'rate limit exceeded, slow down' });
@@ -236,16 +239,12 @@ router.post('/:roomId/messages', async (req, res) => {
     }
 
     if (room.slowMode > 0 && member && !isAdmin) {
-      const slowKey = `${roomId}:${req.user.id}`;
-      const lastSent = slowModeMap.get(slowKey);
-      const now = Date.now();
-      if (lastSent && now - lastSent < room.slowMode * 1000) {
-        const remainingSec = Math.ceil((room.slowMode * 1000 - (now - lastSent)) / 1000);
+      const remainingSec = consumeSlowMode(roomId, req.user.id, room.slowMode);
+      if (remainingSec > 0) {
         return res.status(429).json({
           error: `Slow mode active. Please wait ${remainingSec} seconds before sending another message.`,
         });
       }
-      slowModeMap.set(slowKey, now);
     }
 
     if (room.isDM) {
@@ -447,6 +446,9 @@ async function handleMessageEdit(req: Request, res: Response) {
     if (!trimmed) {
       return res.status(400).json({ error: 'Message text required' });
     }
+    if (trimmed.length > MAX_MESSAGE_LENGTH) {
+      return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
+    }
 
     const room = await verifyRoomAccess(roomId, req.user.id, res, true);
     if (!room) return;
@@ -531,7 +533,7 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
     const messageId = String(req.params.messageId);
     const { emoji } = req.body || {};
 
-    if (!emoji || typeof emoji !== 'string' || !emoji.trim()) {
+    if (!emoji || typeof emoji !== 'string' || !emoji.trim() || emoji.trim().length > MAX_EMOJI_LENGTH) {
       return res.status(400).json({ error: 'Emoji required' });
     }
 
@@ -540,6 +542,7 @@ router.post('/:roomId/messages/:messageId/react', async (req, res) => {
 
     let message = await Message.findOne({ _id: messageId, room: roomId });
     if (!message) return res.status(404).json({ error: 'message not found' });
+    if (message.deleted) return res.status(400).json({ error: 'cannot react to a deleted message' });
 
     const cleanEmoji = emoji.trim();
     const userObjectId = new mongoose.Types.ObjectId(req.user.id);
