@@ -44,6 +44,22 @@ const userSchema = new mongoose.Schema(
       emoji: { type: String, default: '' },
       text: { type: String, default: '' },
     },
+    // Passphrase-encrypted E2EE key pair, opaque to the server. Never selected by default.
+    keyBackup: {
+      type: new mongoose.Schema(
+        {
+          version: { type: Number, required: true },
+          salt: { type: String, required: true },
+          iterations: { type: Number, required: true },
+          data: { type: String, required: true },
+          fingerprint: { type: String, required: true },
+          createdAt: { type: Date, default: Date.now },
+        },
+        { _id: false },
+      ),
+      select: false,
+      default: undefined,
+    },
   },
   { timestamps: true }
 );
