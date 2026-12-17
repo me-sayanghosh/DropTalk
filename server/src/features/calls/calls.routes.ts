@@ -230,6 +230,7 @@ router.put('/log/:logId', async (req, res) => {
       }
     }
 
+    const previousStatus = log.status;
     if (status && ['completed', 'missed', 'rejected', 'cancelled'].includes(status)) {
       log.status = status;
     }
@@ -242,7 +243,9 @@ router.put('/log/:logId', async (req, res) => {
       .populate('receiver', 'username name profileImage privacySettings')
       .populate('room', 'name');
 
-    if (log.receiver && log.caller.toString() === userId) {
+    // Only notify when the status actually changed; repeated PUTs used to send a
+    // duplicate "missed call" notification every time.
+    if (log.receiver && log.caller.toString() === userId && log.status !== previousStatus) {
       const callerObj = populated?.caller as { username?: string } | undefined;
       dispatchMissedCallNotification(
         log.receiver,
