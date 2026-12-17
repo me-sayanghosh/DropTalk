@@ -44,6 +44,9 @@ const userSchema = new mongoose.Schema(
       emoji: { type: String, default: '' },
       text: { type: String, default: '' },
     },
+    // Public half of the E2EE key pair, published so members can compare safety numbers.
+    publicKeyJwk: { type: mongoose.Schema.Types.Mixed, default: null, select: false },
+    publicKeyUpdatedAt: { type: Date, default: null, select: false },
     // Passphrase-encrypted E2EE key pair, opaque to the server. Never selected by default.
     keyBackup: {
       type: new mongoose.Schema(

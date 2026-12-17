@@ -12,6 +12,7 @@ import moderationRoutes from './features/moderation/moderation.routes';
 import threadRoutes from './features/messages/threads.routes';
 import keyRoutes from './features/keys/keys.routes';
 import keyBackupRoutes from './features/keys/keyBackup.routes';
+import identityRoutes from './features/keys/identity.routes';
 import aiRoutes from './features/ai/ai.routes';
 import dmRoutes from './features/dm/dm.routes';
 import notificationRoutes from './features/notifications/notifications.routes';
@@ -87,6 +88,7 @@ export function createApp({ disableCSP = false } = {}) {
   app.use('/api/rooms', threadRoutes);
   app.use('/api/rooms', keyRoutes);
   app.use('/api/key-backup', keyBackupRoutes);
+  app.use('/api/identity-key', identityRoutes);
   app.use('/api/rooms', aiRoutes);
   app.use('/api/ai', aiRoutes);
   app.use('/api/dm', dmRoutes);

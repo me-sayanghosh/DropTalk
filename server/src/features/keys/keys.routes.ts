@@ -2,6 +2,7 @@ import { Router, type Response } from 'express';
 import mongoose from 'mongoose';
 import { requireAuth } from '../../shared/middleware/auth';
 import { Room } from '../rooms/room.model';
+import { User } from '../auth/user.model';
 import { getErrorMessage } from '../../shared/utils/helpers';
 import { MAX_KEY_ENVELOPE_LENGTH, currentKeyEpoch, entryEpoch, upsertRoomKey } from './keyRotation';
 
@@ -102,6 +103,28 @@ router.get('/:roomId/keys/all', async (req, res) => {
     res.json({ keys });
   } catch (err) {
     console.error('[keys] fetch-all error:', getErrorMessage(err));
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Public keys of every member, for comparing safety numbers. Members only.
+router.get('/:roomId/identity-keys', async (req, res) => {
+  try {
+    const access = await requireMemberRoom(String(req.params.roomId), req.user.id, res);
+    if (!access) return;
+    const users = await User.find({ _id: { $in: access.room.members.map((m) => m.user) } })
+      .select('username +publicKeyJwk +publicKeyUpdatedAt')
+      .lean();
+    res.json({
+      keys: users.map((u) => ({
+        userId: u._id.toString(),
+        username: u.username,
+        publicKeyJwk: u.publicKeyJwk || null,
+        updatedAt: u.publicKeyUpdatedAt || null,
+      })),
+    });
+  } catch (err) {
+    console.error('[keys] identity-keys error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });
