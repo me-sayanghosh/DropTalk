@@ -26,6 +26,7 @@ import { CallLog, DMConversation, Message, NotificationItem, Room, User } from '
 import NavRail from '../../../shared/components/NavRail';
 import ClassicChatModals from '../components/ClassicChatModals';
 import UserProfileCard from '../components/UserProfileCard';
+import { uploadAttachment } from '../../../shared/utils/attachmentCrypto';
 import CreateChannelModal from '../components/CreateChannelModal';
 import QuickSwitcherModal from '../components/QuickSwitcherModal';
 import KeyboardShortcutsModal from '../components/KeyboardShortcutsModal';
@@ -420,14 +421,10 @@ export default function Chat() {
               };
             });
           }}
-          onUploadFile={async (f) => {
-            const formData = new FormData();
-            formData.append('file', f);
-            const res = await api.post('/upload', formData, {
-              headers: { 'Content-Type': 'multipart/form-data' },
-            });
-            return res.data?.attachment || null;
-          }}
+          onUploadFile={(f) =>
+            // Files shared in a private room are encrypted in the browser first.
+            uploadAttachment(f, !currentDM && currentRoom?.type === 'private' ? currentRoom.id : null)
+          }
         />
 
         {/* Global Modals & Overlays */}
@@ -841,6 +838,7 @@ export default function Chat() {
                             meId={getEntityId(user)}
                             onDelete={deleteMessage}
                             onDeleteForMe={deleteForMe}
+                            roomId={currentRoom.id}
                             members={members}
                             onRead={handleReadReceipt}
                             readReceipts={readReceipts}
@@ -874,6 +872,7 @@ export default function Chat() {
                           onSaveEdit={editMessage}
                           onCancelEdit={() => setEditingMessage(null)}
                           onEditLastMessage={editLastSentMessage}
+                          encryptRoomId={currentRoom.type === 'private' ? currentRoom.id : null}
                         />
                       </div>
                       <AnimatePresence>

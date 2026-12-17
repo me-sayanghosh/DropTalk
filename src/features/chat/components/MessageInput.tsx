@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { Clock, Film, Music, FileText } from 'lucide-react';
-import { api, getMediaUrl } from '../../../shared/utils';
+import { getMediaUrl } from '../../../shared/utils';
+import { uploadAttachment } from '../../../shared/utils/attachmentCrypto';
 import type { Attachment, Message } from '../../../types';
 import type { ReplyToInfo } from './MessageList';
 
@@ -17,6 +18,8 @@ interface MessageInputProps {
   onSaveEdit?: (id: string, text: string) => void;
   onCancelEdit?: () => void;
   onEditLastMessage?: () => void;
+  /** Set for private rooms: files are encrypted in the browser with this room's key. */
+  encryptRoomId?: string | null;
 }
 
 export default function MessageInput({
@@ -32,6 +35,7 @@ export default function MessageInput({
   onSaveEdit,
   onCancelEdit,
   onEditLastMessage,
+  encryptRoomId = null,
 }: MessageInputProps) {
   const [text, setText] = useState(value || '');
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -130,23 +134,9 @@ export default function MessageInput({
     setUploadErr('');
 
     try {
-      const formData = new FormData();
-      if (files.length === 1) {
-        formData.append('file', files[0]);
-        const res = await api.post('/upload', formData, {
-          headers: { 'Content-Type': 'multipart/form-data' },
-        });
-        if (res.data?.attachment) {
-          setAttachments((prev) => [...prev, res.data.attachment]);
-        }
-      } else {
-        files.slice(0, 5).forEach((f) => formData.append('files', f));
-        const res = await api.post('/upload/multiple', formData, {
-          headers: { 'Content-Type': 'multipart/form-data' },
-        });
-        if (res.data?.attachments) {
-          setAttachments((prev) => [...prev, ...res.data.attachments]);
-        }
+      for (const file of files.slice(0, 5)) {
+        const uploaded = await uploadAttachment(file, encryptRoomId);
+        if (uploaded) setAttachments((prev) => [...prev, uploaded]);
       }
     } catch (err) {
       setUploadErr(err.response?.data?.error || err.message || 'File upload failed');
@@ -358,7 +348,7 @@ export default function MessageInput({
           {attachments.map((att, i) => (
             <div key={i} className="attachment-preview-chip">
               {att.fileType === 'image' ? (
-                <img src={getMediaUrl(att.url)} alt={att.filename} className="att-thumb" />
+                <img src={att.localPreviewUrl || getMediaUrl(att.url)} alt={att.filename} className="att-thumb" />
               ) : (
                 <div className="att-file-icon">
                   {att.fileType === 'video' ? <Film size={16} /> : att.fileType === 'audio' ? <Music size={16} /> : <FileText size={16} />}

@@ -15,6 +15,7 @@ import { getMediaUrl } from '../../../shared/utils';
 import { MessageSkeleton } from '../../../shared/components/ui/SkeletonLoaders';
 import { useAuth } from '../../../shared/context/AuthContext';
 import VoiceNoteBubble from './VoiceNoteBubble';
+import { useResolvedAttachment } from '../hooks/useResolvedAttachment';
 import type { Attachment, Message, RoomMember } from '../../../types';
 
 interface LightboxData {
@@ -29,6 +30,8 @@ export interface ReplyToInfo {
 }
 
 export interface MessageListProps {
+  /** Room the messages belong to; needed to decrypt encrypted attachments. */
+  roomId?: string;
   messages: Message[];
   meId?: string;
   onDelete?: (messageId: string) => void;
@@ -89,12 +92,21 @@ function getDocExtension(filename?: string): string {
   return ext.length <= 4 ? ext : 'FILE';
 }
 
-function renderAttachments(attachments: Attachment[] | undefined, setLightboxData: (data: LightboxData) => void) {
+function AttachmentItem({ att: rawAtt, roomId, children }: { att: Attachment; roomId?: string; children: (att: Attachment) => ReactNode }) {
+  const state = useResolvedAttachment(rawAtt, roomId);
+  if (state.status === 'loading') return <div className="doc-size">🔒 Decrypting…</div>;
+  if (state.status === 'error') return <div className="doc-size">🔒 Encrypted file (waiting for room key)</div>;
+  return <>{children(state.attachment)}</>;
+}
+
+function renderAttachments(attachments: Attachment[] | undefined, setLightboxData: (data: LightboxData) => void, roomId?: string) {
   if (!attachments || attachments.length === 0) return null;
 
   return (
     <div className="msg-attachments">
-      {attachments.map((att, i) => {
+      {attachments.map((rawAtt, i) => (
+        <AttachmentItem key={i} att={rawAtt} roomId={roomId}>
+        {(att) => {
         const fullUrl = getMediaUrl(att.url);
         const fileName = att.filename || 'attachment';
 
@@ -158,13 +170,15 @@ function renderAttachments(attachments: Attachment[] | undefined, setLightboxDat
             </div>
           </a>
         );
-      })}
+        }}
+        </AttachmentItem>
+      ))}
     </div>
   );
 }
 
 export default function MessageList({
-  messages, meId, onDelete, onDeleteForMe, members, onRead, readReceipts,
+  roomId, messages, meId, onDelete, onDeleteForMe, members, onRead, readReceipts,
   onlineUserIds, onOpenThread, onReact, threadCounts, onReply, replyToData, membersMap, onDMUser,
   onEdit, onPin, onUnpin, onOpenForward, pinnedMessages = [], loading = false,
 }: MessageListProps) {
@@ -471,7 +485,7 @@ export default function MessageList({
                     {m.edited && <span className="edited-tag">(edited)</span>}
                   </div>
                 )}
-                {renderAttachments(m.attachments, setLightboxData)}
+                {renderAttachments(m.attachments, setLightboxData, roomId)}
               </>
             )}
 

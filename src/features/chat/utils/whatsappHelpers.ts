@@ -140,9 +140,14 @@ export function collectLightboxMedia(
   messages: Message[],
   targetMedia: LightboxMediaItem
 ): { items: LightboxMediaItem[]; initialIndex: number } {
+  // A decrypted file only exists as a local object URL, so it cannot be matched against
+  // (or navigated to from) the list built from the stored ciphertext URLs.
+  if (targetMedia.url.startsWith('blob:')) return { items: [targetMedia], initialIndex: 0 };
+
   const items: LightboxMediaItem[] = [];
   messages.forEach((msg) => {
     (msg.attachments || []).forEach((att) => {
+      if (att.encrypted) return;
       items.push({
         url: att.url,
         filename: att.filename,

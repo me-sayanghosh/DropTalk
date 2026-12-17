@@ -112,6 +112,11 @@ export interface Attachment {
   fileType: 'image' | 'video' | 'audio' | 'document';
   mimeType?: string;
   size?: number;
+  /** End-to-end encrypted file: `url` is ciphertext and `meta` holds the real name/type/size. */
+  encrypted?: boolean;
+  meta?: string;
+  /** Client only: object URL of the original file so the sender can preview before sending. */
+  localPreviewUrl?: string;
 }
 
 export interface Reaction {

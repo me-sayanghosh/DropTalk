@@ -2,7 +2,8 @@
 
 import React, { useState } from 'react';
 import { Reply, Forward, Trash2, X } from 'lucide-react';
-import { Message } from '../../../types';
+import { Attachment, Message } from '../../../types';
+import { useResolvedAttachment } from '../hooks/useResolvedAttachment';
 import MessageStatusTick from './MessageStatusTick';
 import VoiceNoteBubble from './VoiceNoteBubble';
 import { getMediaUrl } from '../../../shared/utils';
@@ -19,9 +20,27 @@ interface MessageBubbleProps {
   onDelete?: (msgId: string) => void;
   onDeleteForMe?: (msgId: string) => void;
   onMediaClick?: (media: { url: string; fileType?: string; filename?: string }) => void;
+  /** Room the message belongs to; needed to decrypt encrypted attachments. */
+  roomId?: string;
 }
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+/** Downloads and decrypts end-to-end encrypted files; plain files pass straight through. */
+const ResolvedAttachmentView: React.FC<{
+  att: Attachment;
+  roomId?: string;
+  children: (att: Attachment) => React.ReactNode;
+}> = ({ att, roomId, children }) => {
+  const state = useResolvedAttachment(att, roomId);
+  if (state.status === 'loading') {
+    return <div className="text-xs py-2 text-[var(--wa-text-secondary)]">🔒 Decrypting…</div>;
+  }
+  if (state.status === 'error') {
+    return <div className="text-xs py-2 text-[var(--wa-text-secondary)]">🔒 Encrypted file (waiting for room key)</div>;
+  }
+  return <>{children(state.attachment)}</>;
+};
 
 export const MessageBubble: React.FC<MessageBubbleProps> = ({
   message,
@@ -34,6 +53,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onDelete,
   onDeleteForMe,
   onMediaClick,
+  roomId,
 }) => {
   const [showReactionBar, setShowReactionBar] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
@@ -169,22 +189,28 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
           <>
             {/* Voice Note View */}
             {message.isVoiceNote && message.attachments?.[0]?.url ? (
-              <VoiceNoteBubble
-                audioUrl={getMediaUrl(message.attachments[0].url)}
-                duration={message.voiceDuration || 0}
-                waveform={message.voiceWaveform || []}
-                senderAvatar={senderAvatar}
-                isMe={isMe}
-                timestamp={formatMessageTime(message.createdAt)}
-                status={status}
-                readReceiptsEnabled={readReceiptsEnabled}
-              />
+              <ResolvedAttachmentView att={message.attachments[0]} roomId={roomId}>
+                {(voiceAtt) => (
+                  <VoiceNoteBubble
+                    audioUrl={getMediaUrl(voiceAtt.url)}
+                    duration={message.voiceDuration || 0}
+                    waveform={message.voiceWaveform || []}
+                    senderAvatar={senderAvatar}
+                    isMe={isMe}
+                    timestamp={formatMessageTime(message.createdAt)}
+                    status={status}
+                    readReceiptsEnabled={readReceiptsEnabled}
+                  />
+                )}
+              </ResolvedAttachmentView>
             ) : (
               <>
                 {/* Media Gallery / Attachments */}
                 {message.attachments && message.attachments.length > 0 && (
                   <div className="mb-1.5 space-y-1">
-                    {message.attachments.map((att, idx) => {
+                    {message.attachments.map((rawAtt, idx) => (
+                      <ResolvedAttachmentView key={idx} att={rawAtt} roomId={roomId}>
+                      {(att) => {
                       const fullUrl = getMediaUrl(att.url);
                       const isImg = att.fileType === 'image' || /\.(jpg|jpeg|png|webp|gif)$/i.test(att.url);
                       const isVid = att.fileType === 'video' || /\.(mp4|webm|mov)$/i.test(att.url);
@@ -264,7 +290,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                           </svg>
                         </a>
                       );
-                    })}
+                      }}
+                      </ResolvedAttachmentView>
+                    ))}
                   </div>
                 )}
 

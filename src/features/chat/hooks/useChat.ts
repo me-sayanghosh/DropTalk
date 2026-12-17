@@ -29,6 +29,7 @@ import {
   isRoomKeyStale,
   clearRoomKey,
 } from '../../../shared/utils/crypto';
+import { toWireAttachment } from '../../../shared/utils/attachmentCrypto';
 import { cacheManager } from '../../../shared/utils/cacheManager';
 import type {
   Room,
@@ -1035,7 +1036,7 @@ export default function useChat() {
     const payload: Record<string, unknown> = {
       roomId: currentRoom.id,
       text: textToSend,
-      attachments: attachments || [],
+      attachments: (attachments || []).map(toWireAttachment),
       clientMsgId,
       location: location || undefined,
       isVoiceNote: !!isVoiceNote,
@@ -1340,6 +1341,16 @@ export default function useChat() {
   async function forwardMessage(target: ForwardTarget, message: Message) {
     const socket = getSocket();
     if (!socket || !target || !message) return;
+
+    // Forwarding would move ciphertext into a room that cannot read it, or plaintext into
+    // an encrypted room, so it is not offered for encrypted rooms.
+    const sourceEncrypted = currentRoom?.type === 'private';
+    const targetEncrypted =
+      target.type === 'channel' && roomsRef.current.find((r) => r.id === target.id)?.type === 'private';
+    if (sourceEncrypted || targetEncrypted) {
+      setToast("Messages can't be forwarded to or from encrypted rooms.");
+      return;
+    }
 
     const username = typeof message.sender === 'object' ? message.sender.username : message.senderUsername;
     const senderId = extractMessageSenderId(message) || '';

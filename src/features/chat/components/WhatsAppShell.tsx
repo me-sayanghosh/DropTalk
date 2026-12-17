@@ -323,6 +323,7 @@ export const WhatsAppShell: React.FC<WhatsAppShellProps> = ({
           onDelete={onDeleteMessage}
           onDeleteForMe={onDeleteForMe}
           onMediaClick={handleOpenMedia}
+          roomId={activeDM ? undefined : activeRoom?.id}
         />
       );
     });

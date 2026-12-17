@@ -121,6 +121,15 @@ export async function decryptText(aesKey: CryptoKey, ciphertextBase64: string): 
 // Each room has a keyring: one AES key per epoch. A new epoch starts whenever a member
 // is removed, so new messages use a key the removed member never received, while the
 // older keys stay around to read history.
+export async function encryptBytes(aesKey: CryptoKey, data: ArrayBuffer): Promise<Uint8Array> {
+  const iv = window.crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, data);
+  const combined = new Uint8Array(iv.length + ciphertext.byteLength);
+  combined.set(iv, 0);
+  combined.set(new Uint8Array(ciphertext), iv.length);
+  return combined;
+}
+
 const roomKeyrings: Record<string, Map<number, CryptoKey>> = {};
 // The newest epoch we know the room has reached, which can be ahead of our keyring.
 const roomEpochs: Record<string, number> = {};
@@ -168,6 +177,24 @@ export async function decryptRoomText(roomId: string, ciphertextBase64: string):
   for (const { key } of ring) {
     try {
       return await decryptText(key, ciphertextBase64);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError;
+}
+
+/** Decrypt file bytes (iv + ciphertext), trying the newest room key first. */
+export async function decryptRoomBytes(roomId: string, data: ArrayBuffer): Promise<ArrayBuffer> {
+  const ring = getRoomKeyring(roomId).reverse();
+  if (ring.length === 0) throw new Error('no room key');
+  const bytes = new Uint8Array(data);
+  const iv = bytes.slice(0, 12);
+  const ciphertext = bytes.slice(12);
+  let lastError: unknown;
+  for (const { key } of ring) {
+    try {
+      return await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
     } catch (err) {
       lastError = err;
     }
