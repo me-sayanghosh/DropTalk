@@ -8,6 +8,7 @@ import { removeTyping } from '../presence/presence.service';
 import { createNotification } from '../notifications/notifications.service';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
+import { parseMentions, resolveMentionIds } from './mentions';
 
 type AckFn = (payload: Record<string, unknown>) => void;
 
@@ -18,17 +19,6 @@ const DISAPPEARING_MS: Record<string, number> = {
   '7d': 7 * 24 * 60 * 60 * 1000,
   '90d': 90 * 24 * 60 * 60 * 1000,
 };
-
-function parseMentions(text: string) {
-  const matches = text.match(/@(\w+)/g) || [];
-  return [...new Set(matches.map((m) => m.slice(1).toLowerCase()))];
-}
-
-async function resolveMentionIds(usernames: string[], senderId: string) {
-  if (usernames.length === 0) return [];
-  const users = await User.find({ username: { $in: usernames } }).select('_id').lean();
-  return users.map((u) => u._id).filter((id) => id.toString() !== senderId);
-}
 
 async function findIdempotentPayload(roomId: string, senderId: string, clientMsgId?: string | null) {
   if (!clientMsgId) return null;
@@ -174,7 +164,11 @@ export function registerMessageHandlers(
 
         await removeTyping(targetRoomId, socket.user.id);
 
-        const mentionIds = await resolveMentionIds(parseMentions(trimmedText), socket.user.id);
+        const mentionIds = await resolveMentionIds(
+          parseMentions(trimmedText),
+          socket.user.id,
+          (room.members || []).map((m) => m.user),
+        );
         const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
         const expiresAt = timerMs ? new Date(Date.now() + timerMs) : null;
         const loc = location && typeof location === 'object' ? (location as { latitude?: number }) : null;

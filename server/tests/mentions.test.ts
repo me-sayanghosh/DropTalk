@@ -1,0 +1,104 @@
+import { describe, test, expect, beforeAll, afterAll } from '@jest/globals';
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import http from 'http';
+
+process.env.JWT_SECRET = 'test-secret-for-jest';
+
+import { setupMongo, teardownMongo } from './setup';
+import { User } from '../src/features/auth/user.model';
+import { Room } from '../src/features/rooms/room.model';
+import { Message } from '../src/features/messages/message.model';
+import { Notification } from '../src/features/notifications/notification.model';
+import messagesRoutes from '../src/features/messages/messages.routes';
+import { parseMentions } from '../src/features/messages/mentions';
+import { JWT_SECRET } from '../src/shared/utils/constants';
+
+let server: http.Server;
+let port: number;
+
+function makeToken(user: any) {
+  return jwt.sign({ sub: user._id.toString(), username: user.username }, JWT_SECRET, { expiresIn: '15m' });
+}
+
+function post(path: string, token: string, body: any): Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'Content-Length': Buffer.byteLength(data),
+        },
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (c) => (raw += c));
+        res.on('end', () => resolve({ status: res.statusCode || 500, body: JSON.parse(raw) }));
+      },
+    );
+    req.on('error', reject);
+    req.write(data);
+    req.end();
+  });
+}
+
+beforeAll(async () => {
+  await setupMongo();
+  const app = express();
+  app.use(express.json());
+  app.use('/api/rooms', messagesRoutes);
+  await new Promise<void>((resolve) => {
+    server = app.listen(0, () => {
+      port = (server.address() as any).port;
+      resolve();
+    });
+  });
+});
+
+afterAll(async () => {
+  server?.close();
+  await teardownMongo();
+});
+
+describe('mention parsing', () => {
+  test('supports hyphenated usernames and de-duplicates case-insensitively', () => {
+    expect(parseMentions('hi @Alice-Smith and @alice-smith, also @bob_1!')).toEqual(['alice-smith', 'bob_1']);
+  });
+});
+
+describe('mention resolution', () => {
+  test('matches mixed-case usernames but only notifies room members', async () => {
+    const sender = await User.create({ username: 'mention_sender', email: 'ms@test.com' });
+    const member = await User.create({ username: 'MixedCaseMember', email: 'mm@test.com' });
+    const outsider = await User.create({ username: 'OutsiderUser', email: 'ou@test.com' });
+    const room = await Room.create({
+      name: 'mention-room',
+      createdBy: sender._id,
+      type: 'public',
+      members: [
+        { user: sender._id, role: 'owner' },
+        { user: member._id, role: 'member' },
+      ],
+    });
+
+    const res = await post(`/api/rooms/${room._id}/messages`, makeToken(sender), {
+      text: 'hello @mixedcasemember and @outsideruser',
+    });
+    expect(res.status).toBe(201);
+
+    const msg = await Message.findById(res.body.message.id);
+    const mentioned = (msg!.mentions || []).map((id: any) => id.toString());
+    expect(mentioned).toEqual([member._id.toString()]);
+
+    // Give the fire-and-forget notification a moment to land.
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await Notification.countDocuments({ user: outsider._id, type: 'mention' })).toBe(0);
+    expect(await Notification.countDocuments({ user: member._id, type: 'mention' })).toBe(1);
+  });
+});

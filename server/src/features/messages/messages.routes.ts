@@ -9,6 +9,7 @@ import { getIO } from '../../shared/socket/index';
 import { checkSocketRateLimit } from '../../shared/middleware/rateLimit';
 import { createNotification } from '../notifications/notifications.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
+import { parseMentions, resolveMentionIds } from './mentions';
 
 const router = Router();
 const slowModeMap = new Map<string, number>();
@@ -29,17 +30,6 @@ interface ReplyToSummary {
   id: string;
   senderUsername: string;
   text: string;
-}
-
-function parseMentions(text: string) {
-  const matches = text.match(/@(\w+)/g) || [];
-  return [...new Set(matches.map((m) => m.slice(1).toLowerCase()))];
-}
-
-async function resolveMentionIds(usernames: string[], senderId: string) {
-  if (usernames.length === 0) return [];
-  const users = await User.find({ username: { $in: usernames } }).select('_id').lean();
-  return users.map((u) => u._id).filter((id) => id.toString() !== senderId);
 }
 
 async function findExistingByClientMsgId(
@@ -333,7 +323,11 @@ router.post('/:roomId/messages', async (req, res) => {
       validParent = parentStr;
     }
 
-    const mentionIds = await resolveMentionIds(parseMentions(trimmedText), req.user.id);
+    const mentionIds = await resolveMentionIds(
+      parseMentions(trimmedText),
+      req.user.id,
+      (room.members || []).map((m) => m.user),
+    );
     const timerMs = room.disappearingTimer ? DISAPPEARING_MS[room.disappearingTimer] : undefined;
     const expiresAt = timerMs ? new Date(Date.now() + timerMs) : null;
 
@@ -368,57 +362,59 @@ router.post('/:roomId/messages', async (req, res) => {
     cacheService.delete(`msgs:${roomId}:*`);
 
     const io = getIO();
-    if (io) {
-      io.to(roomId).emit('message:new', { roomId, message: payload });
-      if (validParent) {
-        io.to(roomId).emit('message:thread-reply', {
-          roomId,
-          parentMessageId: validParent,
-          reply: payload,
-        });
-      }
+    io?.to(roomId).emit('message:new', { roomId, message: payload });
+    if (validParent) {
+      io?.to(roomId).emit('message:thread-reply', {
+        roomId,
+        parentMessageId: validParent,
+        reply: payload,
+      });
+    }
 
-      const memberIds = (room.members || [])
-        .map((m) => (m.user ? m.user.toString() : ''))
-        .filter((id) => id && id !== req.user.id);
-      const mentionIdStrings = new Set(mentionIds.map((id) => id.toString()));
+    const memberIds = (room.members || [])
+      .map((m) => (m.user ? m.user.toString() : ''))
+      .filter((id) => id && id !== req.user.id);
+    const mentionIdStrings = new Set(mentionIds.map((id) => id.toString()));
 
-      for (const memberId of memberIds) {
-        io.to(`user:${memberId}`).emit('message:new', { roomId, message: payload });
+    // Notifications are persisted even when no socket server is attached
+    // (e.g. serverless deployments), so they must not live behind `if (io)`.
+    for (const memberId of memberIds) {
+      // Members already in the room socket received the event above; avoid
+      // delivering the same message to them a second time via their user room.
+      io?.to(`user:${memberId}`).except(roomId).emit('message:new', { roomId, message: payload });
 
-        if (!mentionIdStrings.has(memberId)) {
-          createNotification({
-            userId: memberId,
-            actorId: req.user.id,
-            type: room.isDM ? 'dm' : 'channel',
-            title: room.isDM ? `New DM from @${req.user.username}` : `#${room.name}: @${req.user.username}`,
-            message: trimmedText ? trimmedText.substring(0, 100) : 'Sent an attachment',
-            link: '/chat',
-            roomId,
-            messageId: msg._id,
-          }).catch((e) => console.error('[notification] error:', getErrorMessage(e)));
-        }
-      }
-
-      for (const mentionedId of mentionIds) {
-        io.to(`user:${mentionedId.toString()}`).emit('message:mention', {
-          roomId,
-          messageId: msg._id.toString(),
-          fromUsername: req.user.username,
-          text: trimmedText.substring(0, 120),
-          roomName: room.name,
-        });
+      if (!mentionIdStrings.has(memberId)) {
         createNotification({
-          userId: mentionedId,
+          userId: memberId,
           actorId: req.user.id,
-          type: 'mention',
-          title: `@${req.user.username} mentioned you in #${room.name}`,
-          message: trimmedText.substring(0, 100),
+          type: room.isDM ? 'dm' : 'channel',
+          title: room.isDM ? `New DM from @${req.user.username}` : `#${room.name}: @${req.user.username}`,
+          message: trimmedText ? trimmedText.substring(0, 100) : 'Sent an attachment',
           link: '/chat',
           roomId,
           messageId: msg._id,
-        }).catch((e) => console.error('[mention notification] error:', getErrorMessage(e)));
+        }).catch((e) => console.error('[notification] error:', getErrorMessage(e)));
       }
+    }
+
+    for (const mentionedId of mentionIds) {
+      io?.to(`user:${mentionedId.toString()}`).emit('message:mention', {
+        roomId,
+        messageId: msg._id.toString(),
+        fromUsername: req.user.username,
+        text: trimmedText.substring(0, 120),
+        roomName: room.name,
+      });
+      createNotification({
+        userId: mentionedId,
+        actorId: req.user.id,
+        type: 'mention',
+        title: `@${req.user.username} mentioned you in #${room.name}`,
+        message: trimmedText.substring(0, 100),
+        link: '/chat',
+        roomId,
+        messageId: msg._id,
+      }).catch((e) => console.error('[mention notification] error:', getErrorMessage(e)));
     }
 
     res.status(201).json({ ok: true, message: payload });
