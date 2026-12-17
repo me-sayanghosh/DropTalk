@@ -123,3 +123,14 @@ describe('identity keys', () => {
     expect((plain as any).publicKeyJwk).toBeUndefined();
   });
 });
+
+describe('identity key lookup', () => {
+  test('any signed-in user can read another user\'s public key, and gets null if none was published', async () => {
+    const found = await call('GET', `/api/identity-key/${alice._id}`, outsider);
+    expect(found.status).toBe(200);
+    expect(found.body.publicKeyJwk).toEqual({ kty: 'RSA', n: aliceJwk.n, e: aliceJwk.e });
+    const none = await call('GET', `/api/identity-key/${bob._id}`, outsider);
+    expect(none.body.publicKeyJwk).toBeNull();
+    expect((await call('GET', '/api/identity-key/not-an-id', outsider)).status).toBe(400);
+  });
+});

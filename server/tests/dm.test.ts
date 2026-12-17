@@ -189,3 +189,110 @@ describe('Direct Messages API', () => {
     expect(messagesAfter).toBe(0);
   });
 });
+
+describe('End-to-end encrypted DMs', () => {
+  const enc = { selfKey: 'self-envelope', partnerKey: 'partner-envelope' };
+  const encryptedFile = { url: '/uploads/x.enc', filename: 'encrypted', fileType: 'document', encrypted: true, meta: 'meta' };
+
+  test('a new encrypted DM stores both key envelopes and never exposes the text in lists or notifications', async () => {
+    const aliceToken = makeToken(alice);
+    const bobToken = makeToken(bob);
+    const res = await request('POST', '/api/dm/send', aliceToken, {
+      toUserId: bob._id.toString(),
+      text: 'Y2lwaGVydGV4dA==',
+      encryption: enc,
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.room.dmEncrypted).toBe(true);
+
+    const room: any = await Room.findById(res.body.room.id);
+    expect(room.dmEncrypted).toBe(true);
+    const byUser = Object.fromEntries(room.encryptedKeys.map((k: any) => [k.user.toString(), k.key]));
+    expect(byUser[alice._id.toString()]).toBe('self-envelope');
+    expect(byUser[bob._id.toString()]).toBe('partner-envelope');
+
+    const convos = await request('GET', '/api/dm/conversations', bobToken);
+    expect(convos.body.conversations[0].lastMessage.text).toBe('Encrypted message');
+    expect(JSON.stringify(convos.body)).not.toContain('envelope');
+
+    const { Notification } = await import('../src/features/notifications/notification.model');
+    await new Promise((r) => setTimeout(r, 100));
+    // the earlier plaintext tests also notified bob; look at the notification for this room
+
+    const notif: any = await Notification.findOne({ user: bob._id, roomId: res.body.room.id });
+    expect(notif?.message).toBe('Encrypted message');
+  });
+
+  test('rejects malformed or oversized key envelopes', async () => {
+    const aliceToken = makeToken(alice);
+    const bad = await request('POST', '/api/dm/send', aliceToken, {
+      toUserId: bob._id.toString(),
+      text: 'x',
+      encryption: { selfKey: 'a', partnerKey: 'b'.repeat(5000) },
+    });
+    expect(bad.status).toBe(400);
+    const missing = await request('POST', '/api/dm/send', aliceToken, {
+      toUserId: bob._id.toString(),
+      text: 'x',
+      encryption: { selfKey: 'a' },
+    });
+    expect(missing.status).toBe(400);
+    expect(await Room.countDocuments({ isDM: true })).toBe(0);
+  });
+
+  test('refuses to mix encrypted and plaintext in an existing conversation', async () => {
+    const aliceToken = makeToken(alice);
+    await request('POST', '/api/dm/send', aliceToken, { toUserId: bob._id.toString(), text: 'plain hello' });
+    const res = await request('POST', '/api/dm/send', aliceToken, {
+      toUserId: bob._id.toString(),
+      text: 'Y2lwaGVy',
+      encryption: enc,
+    });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('dm_exists');
+  });
+
+  test('encrypted DMs require encrypted files, plaintext DMs reject them', async () => {
+    const aliceToken = makeToken(alice);
+    const encRoom = await request('POST', '/api/dm/send', aliceToken, {
+      toUserId: bob._id.toString(),
+      text: 'Y2lwaGVy',
+      encryption: enc,
+    });
+    const plainFile = { url: '/uploads/x.png', filename: 'x.png', fileType: 'image' };
+    await request('POST', `/api/dm/${encRoom.body.room.id}/accept`, makeToken(bob));
+    const bad = await request('POST', `/api/dm/${encRoom.body.room.id}/messages`, aliceToken, {
+      text: 'Y2lwaGVy',
+      attachments: [plainFile],
+    });
+    expect(bad.status).toBe(400);
+    const ok = await request('POST', `/api/dm/${encRoom.body.room.id}/messages`, aliceToken, {
+      text: 'Y2lwaGVy',
+      attachments: [encryptedFile],
+    });
+    expect(ok.status).toBe(201);
+
+    await Room.deleteMany({});
+    const plainRoom = await request('POST', '/api/dm/send', aliceToken, { toUserId: bob._id.toString(), text: 'hello' });
+    await request('POST', `/api/dm/${plainRoom.body.room.id}/accept`, makeToken(bob));
+    const rejected = await request('POST', `/api/dm/${plainRoom.body.room.id}/messages`, aliceToken, {
+      text: 'x',
+      attachments: [encryptedFile],
+    });
+    expect(rejected.status).toBe(400);
+    const accepted = await request('POST', `/api/dm/${plainRoom.body.room.id}/messages`, aliceToken, {
+      text: 'see file',
+      attachments: [plainFile],
+    });
+    expect(accepted.status).toBe(201);
+  });
+
+  test('legacy plaintext DMs keep readable previews', async () => {
+    const aliceToken = makeToken(alice);
+    const bobToken = makeToken(bob);
+    await request('POST', '/api/dm/send', aliceToken, { toUserId: bob._id.toString(), text: 'plain hello' });
+    const convos = await request('GET', '/api/dm/conversations', bobToken);
+    expect(convos.body.conversations[0].lastMessage.text).toBe('plain hello');
+    expect(convos.body.conversations[0].dmEncrypted).toBe(false);
+  });
+});

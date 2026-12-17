@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { requireAuth } from '../../shared/middleware/auth';
 import { getErrorMessage } from '../../shared/utils/helpers';
 import { User } from '../auth/user.model';
@@ -31,6 +32,22 @@ router.put('/', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     console.error('[identity] store error:', getErrorMessage(err));
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Anyone can start a DM with anyone, so a user's public key has to be readable by any
+// signed-in user to encrypt the first message to them. It is a public key.
+router.get('/:userId', async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.userId))) {
+      return res.status(400).json({ error: 'invalid userId' });
+    }
+    const user = await User.findById(req.params.userId).select('+publicKeyJwk').lean();
+    if (!user) return res.status(404).json({ error: 'user not found' });
+    res.json({ publicKeyJwk: user.publicKeyJwk || null });
+  } catch (err) {
+    console.error('[identity] read error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });
   }
 });

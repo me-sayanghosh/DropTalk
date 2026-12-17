@@ -7,8 +7,14 @@ import { requireAuth } from '../../shared/middleware/auth';
 import { getIO } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { createNotification } from '../notifications/notifications.service';
-import { getErrorMessage } from '../../shared/utils/helpers';
-import { MAX_MESSAGE_LENGTH, sanitizeAttachments } from '../messages/messageRules';
+import { generateKeyId, getErrorMessage } from '../../shared/utils/helpers';
+import {
+  MAX_MESSAGE_LENGTH,
+  attachmentRoomError,
+  previewForRoom,
+  sanitizeAttachments,
+} from '../messages/messageRules';
+import { MAX_KEY_ENVELOPE_LENGTH } from '../keys/keyRotation';
 
 const router = Router();
 router.use(requireAuth);
@@ -69,7 +75,30 @@ async function findExistingDMMessage(
 
 router.post('/send', async (req, res) => {
   try {
-    const { toUserId, text, attachments = [] } = req.body || {};
+    const { toUserId, text, attachments = [], encryption } = req.body || {};
+    // For an end-to-end encrypted conversation the sender generates the room key and
+    // wraps it for both people, so the first message can be encrypted before any
+    // key exchange. Only valid when this request creates the conversation.
+    const wantsEncryption = !!encryption;
+    const envelopes = wantsEncryption
+      ? {
+          self: (encryption as { selfKey?: unknown }).selfKey,
+          partner: (encryption as { partnerKey?: unknown }).partnerKey,
+        }
+      : null;
+    if (
+      envelopes &&
+      !(
+        typeof envelopes.self === 'string' &&
+        envelopes.self.length > 0 &&
+        envelopes.self.length <= MAX_KEY_ENVELOPE_LENGTH &&
+        typeof envelopes.partner === 'string' &&
+        envelopes.partner.length > 0 &&
+        envelopes.partner.length <= MAX_KEY_ENVELOPE_LENGTH
+      )
+    ) {
+      return res.status(400).json({ error: 'invalid encryption keys' });
+    }
     const fromUserId = req.user.id;
     const trimmedText = typeof text === 'string' ? text.trim() : '';
 
@@ -111,6 +140,13 @@ router.post('/send', async (req, res) => {
           isDM: true,
           dmStatus: 'pending',
           dmInitiator: fromUserId,
+          dmEncrypted: wantsEncryption,
+          encryptedKeys: envelopes
+            ? [
+                { user: fromUserId, key: envelopes.self, keyId: generateKeyId(), epoch: 1 },
+                { user: toUserId, key: envelopes.partner, keyId: generateKeyId(), epoch: 1 },
+              ]
+            : [],
           members: [
             { user: fromUserId, role: 'member' },
             { user: toUserId, role: 'member' },
@@ -127,6 +163,17 @@ router.post('/send', async (req, res) => {
         return res.status(500).json({ error: 'Failed to initialize direct message conversation' });
       }
     }
+
+    // The text was (or was not) encrypted for a conversation that did not exist yet.
+    // If it does exist and works the other way, refuse rather than mix the two.
+    if (!!room.dmEncrypted !== wantsEncryption) {
+      return res.status(409).json({
+        error: 'This conversation already exists. Open it and send your message there.',
+        code: 'dm_exists',
+      });
+    }
+    const dmAttachmentError = attachmentRoomError(room, safeAttachments);
+    if (dmAttachmentError) return res.status(400).json({ error: dmAttachmentError });
 
     const existingCount = await Message.countDocuments({ room: room._id });
     if (room.dmStatus === 'pending') {
@@ -180,7 +227,7 @@ router.post('/send', async (req, res) => {
       actorId: fromUserId,
       type: 'dm',
       title: `New DM from @${req.user.username}`,
-      message: trimmedText ? trimmedText.substring(0, 100) : 'Sent an attachment',
+      message: previewForRoom(room, trimmedText),
       link: '/chat',
       roomId: room._id,
       messageId: msg._id,
@@ -240,7 +287,7 @@ router.get('/conversations', async (req, res) => {
             : null,
           lastMessage: lastMsg
             ? {
-                text: lastMsg.deleted ? '' : lastMsg.text,
+                text: lastMsg.deleted ? '' : previewForRoom(room, lastMsg.text, Infinity, ''),
                 createdAt: lastMsg.createdAt,
               }
             : null,
@@ -425,6 +472,8 @@ router.post('/:roomId/messages', async (req, res) => {
       'members.user': userId,
     });
     if (!room) return res.status(404).json({ error: 'DM not found' });
+    const attachmentError = attachmentRoomError(room, safeAttachments);
+    if (attachmentError) return res.status(400).json({ error: attachmentError });
 
     const partnerMember = (room.members || []).find((m) => m.user.toString() !== userId);
     if (partnerMember && (await checkDMBlockStatus(userId, partnerMember.user.toString(), res))) {
@@ -515,7 +564,7 @@ router.post('/:roomId/messages', async (req, res) => {
         actorId: userId,
         type: 'dm',
         title: `New DM from @${req.user.username}`,
-        message: trimmedText ? trimmedText.substring(0, 100) : 'Sent an attachment',
+        message: previewForRoom(room, trimmedText),
         link: '/chat',
         roomId: room._id,
         messageId: msg._id,

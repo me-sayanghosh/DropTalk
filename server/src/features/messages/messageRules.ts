@@ -1,4 +1,5 @@
 import { User } from '../auth/user.model';
+import { isEncryptedRoom } from '../rooms/encryption';
 
 export const MAX_MESSAGE_LENGTH = 4000;
 export const MAX_EMOJI_LENGTH = 32;
@@ -11,13 +12,13 @@ export const ENCRYPTED_PREVIEW = 'Encrypted message';
  * being stored in the notification (where it would show as gibberish and linger).
  */
 export function previewForRoom(
-  room: { type?: string | null },
+  room: { type?: string | null; isDM?: boolean | null; dmEncrypted?: boolean | null },
   text: string | null | undefined,
   max = 100,
   emptyFallback = 'Sent an attachment',
 ): string {
   if (!text) return emptyFallback;
-  if (room.type === 'private') return ENCRYPTED_PREVIEW;
+  if (isEncryptedRoom(room)) return ENCRYPTED_PREVIEW;
   return text.substring(0, max);
 }
 
@@ -142,11 +143,11 @@ export function sanitizeAttachments(raw: unknown): SanitizedAttachment[] | null 
  * Returns an error message, or null when the attachments are acceptable for the room.
  */
 export function attachmentRoomError(
-  room: { type?: string | null },
+  room: { type?: string | null; isDM?: boolean | null; dmEncrypted?: boolean | null },
   attachments: SanitizedAttachment[],
 ): string | null {
   if (attachments.length === 0) return null;
-  if (room.type === 'private') {
+  if (isEncryptedRoom(room)) {
     if (attachments.some((a) => !a.encrypted)) return 'attachments in private rooms must be encrypted';
   } else if (attachments.some((a) => a.encrypted)) {
     return 'encrypted attachments are only allowed in private rooms';
