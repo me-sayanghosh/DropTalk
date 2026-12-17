@@ -101,7 +101,10 @@ async function checkDirectBlockStatus(currentUserId: string, targetUserId: strin
 }
 
 async function verifyRoomCallAccess(roomId: string, userId: string): Promise<string | null> {
-  if (!mongoose.Types.ObjectId.isValid(roomId)) return null;
+  // Reject malformed ids: they would otherwise be treated as "no restriction"
+  // and let a client broadcast signalling to arbitrary socket.io rooms
+  // (e.g. `user:<victim>`), bypassing block and membership checks.
+  if (typeof roomId !== 'string' || !mongoose.Types.ObjectId.isValid(roomId)) return 'Invalid roomId';
   const room = await Room.findById(roomId).lean();
   if (!room) return 'Room not found';
   const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === userId);
@@ -327,7 +330,15 @@ async function relaySignalingMessage(
     } else if (toUserId) {
       io.to(`user:${toUserId}`).emit(eventName, payload);
     } else if (roomId) {
-      socket.to(roomId).emit(eventName, payload);
+      // Only relay to participants of the active call, not every room member.
+      const activeSession = activeRoomCalls.get(roomId);
+      if (activeSession) {
+        for (const peer of activeSession.participants.values()) {
+          if (peer.socketId !== socket.id) io.to(peer.socketId).emit(eventName, payload);
+        }
+      } else {
+        socket.to(roomId).emit(eventName, payload);
+      }
     }
     ack?.({ ok: true });
   } catch (err: unknown) {
