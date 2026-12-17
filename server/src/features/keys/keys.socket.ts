@@ -2,27 +2,27 @@ import mongoose from 'mongoose';
 import type { Server, Socket } from 'socket.io';
 import { Room } from '../rooms/room.model';
 import { generateKeyId, getErrorMessage } from '../../shared/utils/helpers';
+import {
+  MAX_KEY_ENVELOPE_LENGTH,
+  currentKeyEpoch,
+  entryEpoch,
+  isRotationPending,
+  upsertRoomKey,
+} from './keyRotation';
+
+const MAX_SHARED_KEYS = 50;
+
+function parseEpoch(value: unknown, max: number): number {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > max) throw new Error('invalid key epoch');
+  return n;
+}
+
+function isEnvelope(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_KEY_ENVELOPE_LENGTH;
+}
 
 type AckFn = (payload: Record<string, unknown>) => void;
-
-interface KeyStoreRoom {
-  encryptedKeys: {
-    findIndex: (fn: (ek: { user: { toString(): string } }) => boolean) => number;
-    push: (entry: { user: string; key: string; keyId: string }) => void;
-    [index: number]: { key: string; keyId?: string | null };
-  };
-}
-
-function upsertRoomKey(room: KeyStoreRoom, userId: string, encryptedKey: string) {
-  const keyId = generateKeyId();
-  const existingIdx = (room.encryptedKeys || []).findIndex((ek) => ek.user.toString() === userId);
-  if (existingIdx >= 0) {
-    room.encryptedKeys[existingIdx].key = encryptedKey;
-    room.encryptedKeys[existingIdx].keyId = keyId;
-  } else {
-    room.encryptedKeys.push({ user: userId, key: encryptedKey, keyId });
-  }
-}
 
 async function verifyRoomKeyMember(roomId: string, userId: string, joined: Set<string>) {
   if (!mongoose.Types.ObjectId.isValid(roomId)) {
@@ -56,29 +56,34 @@ export function registerKeyHandlers(
         socket.user.publicKeyJwk = publicKeyJwk;
       }
 
+      const epoch = currentKeyEpoch(room);
+      const rotationNeeded = isRotationPending(room);
       const myKeys = room.encryptedKeys.filter((ek) => ek.user.toString() === socket.user.id);
-      if (myKeys.length > 0) {
-        ack?.({
-          ok: true,
-          hasKey: true,
-          encryptedKeys: myKeys.map((k) => ({ key: k.key, keyId: k.keyId })),
-        });
+      const hasLatest = myKeys.some((k) => entryEpoch(k) === epoch);
+      const envelopes = myKeys.map((k) => ({ key: k.key, keyId: k.keyId, epoch: entryEpoch(k) }));
+
+      if (hasLatest) {
+        ack?.({ ok: true, hasKey: true, encryptedKeys: envelopes, epoch, rotationNeeded: false });
         return;
       }
 
-      const sockets = await io.in(roomId).fetchSockets();
-      for (const s of sockets) {
-        if (s.user?.id !== socket.user.id) {
-          s.emit('room:key-share-request', {
-            roomId,
-            requesterId: socket.user.id,
-            requesterUsername: socket.user.username,
-            requesterPublicKeyJwk: socket.user.publicKeyJwk,
-          });
+      // After a removal nobody holds the latest key yet: an admin must rotate first, so
+      // there is nobody to ask for it.
+      if (!rotationNeeded) {
+        const sockets = await io.in(roomId).fetchSockets();
+        for (const s of sockets) {
+          if (s.user?.id !== socket.user.id) {
+            s.emit('room:key-share-request', {
+              roomId,
+              requesterId: socket.user.id,
+              requesterUsername: socket.user.username,
+              requesterPublicKeyJwk: socket.user.publicKeyJwk,
+            });
+          }
         }
       }
 
-      ack?.({ ok: true, hasKey: false });
+      ack?.({ ok: true, hasKey: false, encryptedKeys: envelopes, epoch, rotationNeeded });
     } catch (err) {
       const message = getErrorMessage(err);
       ack?.({ ok: false, error: message });
@@ -86,71 +91,186 @@ export function registerKeyHandlers(
     }
   });
 
-  socket.on('room:key-share', async ({ roomId, targetUserId, encryptedKey }: { roomId: string; targetUserId: string; encryptedKey: string }, ack?: AckFn) => {
-    try {
-      if (!roomId || !targetUserId || !encryptedKey || typeof encryptedKey !== 'string') {
-        throw new Error('roomId, targetUserId, and encryptedKey required');
-      }
-      if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
-        throw new Error('invalid targetUserId');
-      }
+  async function deliverKey(
+    roomId: string,
+    targetUserId: string,
+    payload: { encryptedKey: string; epoch: number },
+  ) {
+    const body = {
+      roomId,
+      encryptedKey: payload.encryptedKey,
+      epoch: payload.epoch,
+      fromUserId: socket.user.id,
+      fromUsername: socket.user.username,
+    };
+    io.to(`user:${targetUserId}`).emit('room:key-receive', body);
+    const roomSockets = await io.in(roomId).fetchSockets();
+    for (const s of roomSockets) {
+      if (s.user?.id === targetUserId) s.emit('room:key-receive', body);
+    }
+  }
 
-      const { room, member } = await verifyRoomKeyMember(roomId, socket.user.id, joined);
-
-      const targetBanned = (room.bannedUsers || []).some((b) => b.user.toString() === targetUserId);
-      if (targetBanned) throw new Error('target user is banned from this room');
-
-      const targetIsMember = room.members.some((m) => m.user.toString() === targetUserId);
-      if (!targetIsMember) throw new Error('target user is not a member of this room');
-
-      const existingKey = (room.encryptedKeys || []).find((ek) => ek.user.toString() === targetUserId);
-      const isAdmin = member.role === 'owner' || member.role === 'moderator';
-      if (existingKey && targetUserId !== socket.user.id && !isAdmin) {
-        throw new Error('only room admins can overwrite an existing member key');
-      }
-
-      upsertRoomKey(room, targetUserId, encryptedKey);
-      await room.save();
-
-      const payload = {
+  socket.on(
+    'room:key-share',
+    async (
+      {
         roomId,
+        targetUserId,
         encryptedKey,
-        fromUserId: socket.user.id,
-        fromUsername: socket.user.username,
-      };
-
-      io.to(`user:${targetUserId}`).emit('room:key-receive', payload);
-
-      const targetSockets = await io.in(roomId).fetchSockets();
-      for (const s of targetSockets) {
-        if (s.user?.id === targetUserId) {
-          s.emit('room:key-receive', payload);
+        epoch,
+        keys,
+      }: {
+        roomId: string;
+        targetUserId: string;
+        encryptedKey?: string;
+        epoch?: number;
+        keys?: Array<{ epoch: number; encryptedKey: string }>;
+      },
+      ack?: AckFn,
+    ) => {
+      try {
+        if (!roomId || !targetUserId) {
+          throw new Error('roomId and targetUserId required');
         }
+        if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+          throw new Error('invalid targetUserId');
+        }
+
+        const { room, member } = await verifyRoomKeyMember(roomId, socket.user.id, joined);
+        const latest = currentKeyEpoch(room);
+
+        // Accept either a list of envelopes (one per epoch the sender holds) or the
+        // legacy single envelope, which is for the current epoch unless stated.
+        const rawList = Array.isArray(keys) && keys.length > 0
+          ? keys
+          : [{ epoch: epoch ?? latest, encryptedKey: encryptedKey as string }];
+        if (rawList.length > MAX_SHARED_KEYS) throw new Error('too many keys');
+
+        const list = rawList.map((k) => {
+          if (!isEnvelope(k.encryptedKey)) throw new Error('encryptedKey required');
+          return { epoch: parseEpoch(k.epoch, latest), encryptedKey: k.encryptedKey };
+        });
+
+        const targetBanned = (room.bannedUsers || []).some((b) => b.user.toString() === targetUserId);
+        if (targetBanned) throw new Error('target user is banned from this room');
+
+        const targetIsMember = room.members.some((m) => m.user.toString() === targetUserId);
+        if (!targetIsMember) throw new Error('target user is not a member of this room');
+
+        const isAdmin = member.role === 'owner' || member.role === 'moderator';
+        for (const item of list) {
+          const existing = room.encryptedKeys.find(
+            (ek) => ek.user.toString() === targetUserId && entryEpoch(ek) === item.epoch,
+          );
+          if (existing && targetUserId !== socket.user.id && !isAdmin) {
+            throw new Error('only room admins can overwrite an existing member key');
+          }
+        }
+
+        for (const item of list) {
+          upsertRoomKey(room, targetUserId, item.encryptedKey, item.epoch);
+        }
+        await room.save();
+
+        for (const item of list) {
+          await deliverKey(roomId, targetUserId, item);
+        }
+
+        ack?.({ ok: true });
+      } catch (err) {
+        const message = getErrorMessage(err);
+        ack?.({ ok: false, error: message });
+        socket.emit('error', { message });
       }
+    },
+  );
 
-      ack?.({ ok: true });
-    } catch (err) {
-      const message = getErrorMessage(err);
-      ack?.({ ok: false, error: message });
-      socket.emit('error', { message });
-    }
-  });
+  socket.on(
+    'room:key-store',
+    async (
+      { roomId, encryptedKey, epoch }: { roomId: string; encryptedKey: string; epoch?: number },
+      ack?: AckFn,
+    ) => {
+      try {
+        if (!roomId || !isEnvelope(encryptedKey)) {
+          throw new Error('roomId and encryptedKey required');
+        }
+        const { room } = await verifyRoomKeyMember(roomId, socket.user.id, joined);
+        const keyEpoch = parseEpoch(epoch ?? currentKeyEpoch(room), currentKeyEpoch(room));
 
-  socket.on('room:key-store', async ({ roomId, encryptedKey }: { roomId: string; encryptedKey: string }, ack?: AckFn) => {
-    try {
-      if (!roomId || !encryptedKey || typeof encryptedKey !== 'string') {
-        throw new Error('roomId and encryptedKey required');
+        upsertRoomKey(room, socket.user.id, encryptedKey, keyEpoch);
+        await room.save();
+
+        ack?.({ ok: true });
+      } catch (err) {
+        const message = getErrorMessage(err);
+        ack?.({ ok: false, error: message });
+        socket.emit('error', { message });
       }
-      const { room } = await verifyRoomKeyMember(roomId, socket.user.id, joined);
+    },
+  );
 
-      upsertRoomKey(room, socket.user.id, encryptedKey);
-      await room.save();
+  // An admin client generated the next room key after a member was removed and wrapped it
+  // for every remaining member it has a public key for. Members that were offline get
+  // theirs later through the normal key-share flow.
+  socket.on(
+    'room:key-rotate',
+    async (
+      {
+        roomId,
+        epoch,
+        keys,
+      }: { roomId: string; epoch: number; keys: Array<{ userId: string; encryptedKey: string }> },
+      ack?: AckFn,
+    ) => {
+      try {
+        if (!roomId || !Array.isArray(keys) || keys.length === 0) {
+          throw new Error('roomId, epoch and keys required');
+        }
+        const { room, member } = await verifyRoomKeyMember(roomId, socket.user.id, joined);
+        if (room.type !== 'private') throw new Error('key rotation only for private rooms');
+        if (member.role !== 'owner' && member.role !== 'moderator') {
+          throw new Error('only room admins can rotate the room key');
+        }
 
-      ack?.({ ok: true });
-    } catch (err) {
-      const message = getErrorMessage(err);
-      ack?.({ ok: false, error: message });
-      socket.emit('error', { message });
-    }
-  });
+        const latest = currentKeyEpoch(room);
+        const nextEpoch = parseEpoch(epoch, latest);
+        if (nextEpoch !== latest || latest < 2) throw new Error('stale key epoch');
+        if (keys.length > room.members.length) throw new Error('too many keys');
+
+        const memberIds = new Set(room.members.map((m) => m.user.toString()));
+        const seen = new Set<string>();
+        const entries = keys.map((k) => {
+          const userId = String(k.userId);
+          if (!mongoose.Types.ObjectId.isValid(userId) || !memberIds.has(userId)) {
+            throw new Error('key target is not a member of this room');
+          }
+          if (seen.has(userId)) throw new Error('duplicate key target');
+          seen.add(userId);
+          if (!isEnvelope(k.encryptedKey)) throw new Error('encryptedKey required');
+          return { user: userId, key: k.encryptedKey, keyId: generateKeyId(), epoch: nextEpoch };
+        });
+        if (!seen.has(socket.user.id)) throw new Error('rotation must include the rotating admin');
+
+        // Atomic: only the first admin to finish wins; a concurrent removal bumps keyEpoch
+        // and makes this a stale rotation.
+        const result = await Room.updateOne(
+          { _id: roomId, keyEpoch: nextEpoch, 'encryptedKeys.epoch': { $ne: nextEpoch } },
+          { $push: { encryptedKeys: { $each: entries } } },
+        );
+        if (result.modifiedCount === 0) throw new Error('key rotation already completed or stale');
+
+        for (const e of entries) {
+          await deliverKey(roomId, e.user, { encryptedKey: e.key, epoch: nextEpoch });
+        }
+        io.to(roomId).emit('room:key-rotated', { roomId, epoch: nextEpoch });
+
+        ack?.({ ok: true, epoch: nextEpoch });
+      } catch (err) {
+        const message = getErrorMessage(err);
+        ack?.({ ok: false, error: message });
+        socket.emit('error', { message });
+      }
+    },
+  );
 }

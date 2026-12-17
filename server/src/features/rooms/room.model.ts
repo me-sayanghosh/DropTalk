@@ -21,8 +21,10 @@ const roomSchema = new mongoose.Schema(
         user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
         key: { type: String, required: true },
         keyId: { type: String, default: null },
+        epoch: { type: Number, default: 1 },
       },
     ],
+    keyEpoch: { type: Number, default: 1 },
     pendingRequests: [
       {
         user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -96,6 +98,7 @@ roomSchema.methods.toSummary = function () {
     groupDescription: this.groupDescription || '',
     onlyAdminsCanMessage: !!this.onlyAdminsCanMessage,
     inviteCode: this.inviteCode || null,
+    keyEpoch: this.keyEpoch || 1,
   };
 };
 

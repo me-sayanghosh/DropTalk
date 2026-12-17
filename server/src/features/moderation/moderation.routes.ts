@@ -7,6 +7,7 @@ import { User } from '../auth/user.model';
 import { getIO, kickUserFromRoomSockets, toPublicSocketUser } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
+import { announceKeyRotationNeeded, bumpKeyEpoch, currentKeyEpoch } from '../keys/keyRotation';
 
 const router = Router();
 router.use(requireAuth);
@@ -88,9 +89,11 @@ router.post('/:roomId/members/:userId/kick', requireAtLeastRole('moderator'), as
 
     room.members.pull({ user: userId });
     room.encryptedKeys?.pull({ user: userId });
+    const rotate = bumpKeyEpoch(room);
     await room.save();
 
     await notifyRoomKick(room._id.toString(), userId, !!ban);
+    if (rotate) announceKeyRotationNeeded(getIO(), room._id.toString(), currentKeyEpoch(room));
     res.json({ ok: true, kicked: userId, banned: !!ban });
   } catch (err) {
     console.error('[moderation] kick error:', getErrorMessage(err));
@@ -253,9 +256,11 @@ router.post('/:roomId/ban/:userId', requireAtLeastRole('moderator'), async (req,
     room.bannedUsers.push({ user: userId, bannedAt: new Date(), bannedBy: req.user.id });
     room.members.pull({ user: userId });
     room.encryptedKeys?.pull({ user: userId });
+    const rotate = bumpKeyEpoch(room);
     await room.save();
 
     await notifyRoomKick(room._id.toString(), userId, true);
+    if (rotate) announceKeyRotationNeeded(getIO(), room._id.toString(), currentKeyEpoch(room));
     res.json({ ok: true, banned: userId });
   } catch (err) {
     console.error('[moderation] ban error:', getErrorMessage(err));

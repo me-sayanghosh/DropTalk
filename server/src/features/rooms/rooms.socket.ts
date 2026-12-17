@@ -4,6 +4,7 @@ import { Room } from './room.model';
 import { User } from '../auth/user.model';
 import { setUserCurrentRoom, clearUserCurrentRoom } from '../presence/presence.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
+import { announceKeyRotationNeeded, bumpKeyEpoch, currentKeyEpoch } from '../keys/keyRotation';
 import {
   emitFilteredPresenceUpdate,
   isUserOnlineHidden,
@@ -195,9 +196,11 @@ export function registerRoomHandlers(
 
       room.members.pull({ user: userId });
       room.encryptedKeys.pull({ user: userId });
+      const rotate = bumpKeyEpoch(room);
       await room.save();
 
       await kickUserFromRoomSockets(io, roomId, userId, !!ban);
+      if (rotate) announceKeyRotationNeeded(io, roomId, currentKeyEpoch(room));
 
       const online = await getOnlineUsers(io, roomId);
       io.to(roomId).emit('room:online', { roomId, online });

@@ -827,6 +827,13 @@ router.delete('/delete-account', requireAuth, async (req, res) => {
       await Room.deleteMany({ _id: { $in: dmRoomIds } });
     }
 
+    // Encrypted rooms the user belonged to need a fresh key once they are gone.
+    await Room.updateMany(
+      { type: 'private', isDM: { $ne: true }, 'members.user': userObjectId },
+      // Pipeline form so rooms created before keyEpoch existed go from 1 to 2, not to 1.
+      [{ $set: { keyEpoch: { $add: [{ $ifNull: ['$keyEpoch', 1] }, 1] } } }],
+    );
+
     await Room.updateMany(
       {
         $or: [

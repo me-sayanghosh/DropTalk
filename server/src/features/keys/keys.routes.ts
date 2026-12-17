@@ -2,7 +2,8 @@ import { Router, type Response } from 'express';
 import mongoose from 'mongoose';
 import { requireAuth } from '../../shared/middleware/auth';
 import { Room } from '../rooms/room.model';
-import { generateKeyId, getErrorMessage } from '../../shared/utils/helpers';
+import { getErrorMessage } from '../../shared/utils/helpers';
+import { MAX_KEY_ENVELOPE_LENGTH, currentKeyEpoch, entryEpoch, upsertRoomKey } from './keyRotation';
 
 const router = Router();
 router.use(requireAuth);
@@ -56,14 +57,15 @@ router.post('/:roomId/keys', async (req, res) => {
       }
     }
 
-    const keyId = generateKeyId();
-    const existingIdx = room.encryptedKeys.findIndex((ek) => ek.user.toString() === effectiveUserId);
-    if (existingIdx >= 0) {
-      room.encryptedKeys[existingIdx].key = encryptedKey;
-      room.encryptedKeys[existingIdx].keyId = keyId;
-    } else {
-      room.encryptedKeys.push({ user: effectiveUserId, key: encryptedKey, keyId });
+    const latest = currentKeyEpoch(room);
+    const epoch = req.body?.epoch === undefined ? latest : Number(req.body.epoch);
+    if (!Number.isInteger(epoch) || epoch < 1 || epoch > latest) {
+      return res.status(400).json({ error: 'invalid key epoch' });
     }
+    if (encryptedKey.length > MAX_KEY_ENVELOPE_LENGTH) {
+      return res.status(400).json({ error: 'encryptedKey too large' });
+    }
+    upsertRoomKey(room, effectiveUserId, encryptedKey, epoch);
 
     await room.save();
     res.json({ ok: true });
@@ -80,8 +82,8 @@ router.get('/:roomId/keys', async (req, res) => {
 
     const myKeys = access.room.encryptedKeys
       .filter((ek) => ek.user.toString() === req.user.id)
-      .map((ek) => ({ key: ek.key, keyId: ek.keyId }));
-    res.json({ encryptedKeys: myKeys });
+      .map((ek) => ({ key: ek.key, keyId: ek.keyId, epoch: entryEpoch(ek) }));
+    res.json({ encryptedKeys: myKeys, epoch: currentKeyEpoch(access.room) });
   } catch (err) {
     console.error('[keys] fetch error:', getErrorMessage(err));
     res.status(500).json({ error: 'Internal server error' });

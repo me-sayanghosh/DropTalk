@@ -9,6 +9,7 @@ import { Message } from '../messages/message.model';
 import { getIO, kickUserFromRoomSockets } from '../../shared/socket/index';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
+import { announceKeyRotationNeeded, bumpKeyEpoch, currentKeyEpoch } from '../keys/keyRotation';
 
 const router = Router();
 
@@ -438,6 +439,7 @@ router.post('/:roomId/leave', async (req, res) => {
 
     room.members.splice(memberIdx, 1);
     room.encryptedKeys.pull({ user: req.user.id });
+    const rotate = bumpKeyEpoch(room);
     await room.save();
 
     const io = getIO();
@@ -447,6 +449,7 @@ router.post('/:roomId/leave', async (req, res) => {
         roomId: req.params.roomId,
         userId: req.user.id,
       });
+      if (rotate) announceKeyRotationNeeded(io, req.params.roomId, currentKeyEpoch(room));
     }
 
     res.json({ ok: true, roomId: req.params.roomId });
