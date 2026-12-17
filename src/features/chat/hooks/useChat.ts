@@ -887,12 +887,16 @@ export default function useChat() {
     if (!currentRoom) return;
     let textToSend = text || '';
 
-    if (isPrivate && hasKey && textToSend) {
+    if (currentRoom.type === 'private' && textToSend) {
+      // Never fall back to plaintext in an end-to-end encrypted room: if the room
+      // key has not arrived yet, refuse to send instead of leaking the message.
+      const aesKey = getRoomKey(currentRoom.id);
+      if (!aesKey) {
+        setToast('Encryption key not ready yet. Please wait a moment and try again.');
+        return;
+      }
       try {
-        const aesKey = getRoomKey(currentRoom.id);
-        if (aesKey) {
-          textToSend = await encryptText(aesKey, text || '');
-        }
+        textToSend = await encryptText(aesKey, textToSend);
       } catch (err) {
         console.error('encrypt failed:', err);
         return;
@@ -1121,6 +1125,10 @@ export default function useChat() {
     const roomId = currentRoom.id;
     let payloadText = trimmed;
     const aesKey = currentRoom.type === 'private' ? getRoomKey(roomId) : undefined;
+    if (currentRoom.type === 'private' && !aesKey) {
+      setToast('Encryption key not ready yet. Please wait a moment and try again.');
+      return;
+    }
     if (aesKey) {
       payloadText = await encryptText(aesKey, trimmed);
     }
