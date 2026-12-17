@@ -245,7 +245,9 @@ export function connectSocket(accessToken: string): Socket | null {
     auth: { token: accessToken },
     transports: ['websocket', 'polling'],
     reconnection: true,
-    reconnectionAttempts: 10,
+    // Keep retrying: giving up after a few attempts left clients permanently
+    // offline after a brief server restart or network outage until a page reload.
+    reconnectionAttempts: Infinity,
     reconnectionDelay: 1000,
     reconnectionDelayMax: 5000,
   });
