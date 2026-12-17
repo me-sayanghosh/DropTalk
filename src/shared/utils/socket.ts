@@ -70,9 +70,26 @@ export function isSocketConnected(): boolean {
   return Boolean(socket && socket.connected);
 }
 
+let isFlushingOfflineQueue = false;
+
+function offlineItemKey(item: OfflineQueueItem): string {
+  return `${item.timestamp}|${item.event}|${String(item.data?.clientMsgId ?? '')}`;
+}
+
 async function flushOfflineQueue(): Promise<void> {
+  // Overlapping flushes (rapid reconnects) would replay the same items twice.
+  if (isFlushingOfflineQueue) return;
   const queue = getOfflineQueue();
   if (queue.length === 0) return;
+  isFlushingOfflineQueue = true;
+  try {
+    await flushQueueItems(queue);
+  } finally {
+    isFlushingOfflineQueue = false;
+  }
+}
+
+async function flushQueueItems(queue: OfflineQueueItem[]): Promise<void> {
 
   const sorted = queue.sort((a, b) => a.timestamp - b.timestamp);
   const remaining: OfflineQueueItem[] = [];
@@ -101,7 +118,19 @@ async function flushOfflineQueue(): Promise<void> {
   if (httpPromises.length > 0) {
     await Promise.allSettled(httpPromises);
   }
-  setOfflineQueue(remaining);
+
+  // Messages may have been queued while the HTTP flush was awaiting. Re-read the
+  // stored queue and only drop the items we actually delivered, instead of
+  // overwriting it with a stale snapshot (which silently lost those messages).
+  const attemptedKeys = new Set(sorted.map(offlineItemKey));
+  const retainedKeys = new Set(remaining.map(offlineItemKey));
+  const latest = getOfflineQueue();
+  setOfflineQueue(
+    latest.filter((item) => {
+      const key = offlineItemKey(item);
+      return !attemptedKeys.has(key) || retainedKeys.has(key);
+    }),
+  );
 }
 
 export function sendOffline(event: string, data: OutgoingMessagePayload): void {
