@@ -211,19 +211,21 @@ router.post('/verify-otp', async (req, res) => {
       return res.status(400).json({ error: 'Verification code has expired. Please request a new one.' });
     }
 
-    if ((otpRecord.attempts || 0) >= 5) {
+    // Claim an attempt atomically *before* comparing, so concurrent guesses
+    // cannot all slip past the attempt limit while the counter is stale.
+    const claimed = await Otp.findOneAndUpdate(
+      { _id: otpRecord._id, attempts: { $lt: 5 } },
+      { $inc: { attempts: 1 } },
+      { new: true },
+    );
+    if (!claimed) {
       await Otp.deleteMany({ email: cleanEmail });
       return res.status(429).json({ error: 'Too many invalid attempts. Please request a new verification code.' });
     }
 
     const isValid = await bcrypt.compare(cleanOtp, otpRecord.otpHash);
     if (!isValid) {
-      const updated = await Otp.findByIdAndUpdate(
-        otpRecord._id,
-        { $inc: { attempts: 1 } },
-        { new: true },
-      );
-      if ((updated?.attempts || 0) >= 5) {
+      if (claimed.attempts >= 5) {
         await Otp.deleteMany({ email: cleanEmail });
         return res.status(429).json({ error: 'Too many invalid attempts. Please request a new verification code.' });
       }
@@ -432,7 +434,11 @@ router.put('/profile', requireAuth, async (req, res) => {
     const update: Record<string, unknown> = {};
 
     if (name !== undefined) {
-      update.name = String(name).trim();
+      const cleanName = String(name).trim();
+      if (cleanName.length > 80) {
+        return res.status(400).json({ error: 'name must be 80 characters or fewer' });
+      }
+      update.name = cleanName;
     }
 
     if (username !== undefined) {
