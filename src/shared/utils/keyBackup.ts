@@ -1,6 +1,7 @@
 import { api } from './api';
 import { STORAGE_KEYS } from './constants';
 import { getUserKeyPair } from './crypto';
+import { keyFingerprint } from './safetyNumber';
 
 /**
  * Passphrase-protected backup of the E2EE key pair.
@@ -62,11 +63,7 @@ async function deriveBackupKey(passphrase: string, salt: Uint8Array, iterations:
   );
 }
 
-async function fingerprintOf(publicKeyJwk: JsonWebKey): Promise<string> {
-  const canonical = JSON.stringify({ e: publicKeyJwk.e, n: publicKeyJwk.n });
-  const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
+const fingerprintOf = keyFingerprint;
 
 function readLocalKeyPair(): StoredKeyPair | null {
   if (typeof window === 'undefined') return null;

@@ -30,6 +30,7 @@ import {
   clearRoomKey,
 } from '../../../shared/utils/crypto';
 import { toWireAttachment } from '../../../shared/utils/attachmentCrypto';
+import { loadMemberIdentities, publishIdentityKey } from '../../../shared/utils/safetyNumber';
 import { cacheManager } from '../../../shared/utils/cacheManager';
 import type {
   Room,
@@ -282,11 +283,29 @@ export default function useChat() {
     }
   }
 
+  /** Tell the user when a member's key differs from the one they saw before. */
+  async function warnAboutChangedKeys(roomId: string) {
+    try {
+      const changed = (await loadMemberIdentities(roomId)).filter(
+        (m) => m.trust === 'changed' && m.userId !== userRef.current?.id,
+      );
+      if (changed.length > 0) {
+        setToast(
+          `${changed.map((m) => `@${m.username}`).join(', ')}'s encryption key changed. Check their safety number in the members list.`,
+        );
+      }
+    } catch {
+      // not a member, offline, or no keys published yet
+    }
+  }
+
   async function initiateKeyExchange(roomId: string): Promise<void> {
     const socket = getSocket();
     if (!socket) return;
 
     const publicKeyJwk = await getPublicKeyJwk();
+    if (publicKeyJwk) void publishIdentityKey(publicKeyJwk);
+    void warnAboutChangedKeys(roomId);
     await new Promise<void>((resolve) => {
       let settled = false;
       const done = () => {

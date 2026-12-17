@@ -5,6 +5,8 @@ import { Users, Search, Crown, Shield } from 'lucide-react';
 import { api } from '../../../shared/utils';
 import PendingRequests from './PendingRequests';
 import { Room, RoomMember, User } from '../../../types';
+import SafetyNumberModal from './SafetyNumberModal';
+import { loadMemberIdentities, type MemberIdentity } from '../../../shared/utils/safetyNumber';
 
 interface OnlineEntry {
   id?: string;
@@ -43,6 +45,23 @@ export default function ChannelMembersPage({
   const [filterTab, setFilterTab] = useState<'all' | 'online' | 'mods'>('all');
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{ userId: string; ban: boolean } | null>(null);
+  const [identities, setIdentities] = useState<Record<string, MemberIdentity>>({});
+  const [verifying, setVerifying] = useState<string | null>(null);
+  const isEncrypted = room.type === 'private';
+
+  const refreshIdentities = React.useCallback(async () => {
+    if (!isEncrypted) return;
+    try {
+      const list = await loadMemberIdentities(room.id);
+      setIdentities(Object.fromEntries(list.map((i) => [i.userId, i])));
+    } catch {
+      // Safety numbers are optional; the page works without them.
+    }
+  }, [room.id, isEncrypted]);
+
+  React.useEffect(() => {
+    refreshIdentities();
+  }, [refreshIdentities, members.length]);
 
   const onlineIds = useMemo(() => {
     return new Set(online.map((u) => u.id || u._id).filter((id): id is string => Boolean(id)));
@@ -329,6 +348,22 @@ export default function ChannelMembersPage({
                       </button>
                     )}
 
+                    {isEncrypted && !isSelf && (
+                      <button
+                        type="button"
+                        className="cmp-action-btn"
+                        onClick={() => setVerifying(memberUserIdStr)}
+                        title="Compare safety numbers to check this member's encryption key"
+                        style={identities[memberUserIdStr]?.trust === 'changed' ? { color: '#e5484d' } : undefined}
+                      >
+                        {identities[memberUserIdStr]?.trust === 'verified'
+                          ? '✓ Verified'
+                          : identities[memberUserIdStr]?.trust === 'changed'
+                            ? '⚠ Key changed'
+                            : 'Verify'}
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       className="cmp-action-btn cmp-profile-btn"
@@ -399,6 +434,15 @@ export default function ChannelMembersPage({
           </div>
         )}
       </div>
+      {verifying && identities[verifying] && (
+        <SafetyNumberModal
+          member={identities[verifying]}
+          onClose={() => setVerifying(null)}
+          onChanged={() => {
+            refreshIdentities();
+          }}
+        />
+      )}
     </div>
   );
 }
