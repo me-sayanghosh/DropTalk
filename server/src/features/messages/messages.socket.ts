@@ -11,7 +11,19 @@ import { createNotification } from '../notifications/notifications.service';
 import { cacheService } from '../../shared/cache/cache.service';
 import { getErrorMessage } from '../../shared/utils/helpers';
 import { mentionsForMessage } from './mentions';
-import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, attachmentRoomError, consumeSlowMode, previewForRoom, getDMBlockError, sanitizeAttachments } from './messageRules';
+import {
+  MAX_EMOJI_LENGTH,
+  MAX_ENCRYPTED_MESSAGE_LENGTH,
+  MAX_MESSAGE_LENGTH,
+  attachmentRoomError,
+  consumeSlowMode,
+  extrasToStore,
+  messageLengthError,
+  previewForRoom,
+  getDMBlockError,
+  sanitizeAttachments,
+  sealedContentError,
+} from './messageRules';
 
 type AckFn = (payload: Record<string, unknown>) => void;
 
@@ -55,6 +67,7 @@ export function registerMessageHandlers(
         location = null,
         caption = '',
         mentions: requestedMentions,
+        extras,
       }: Record<string, unknown>,
       ack?: AckFn,
     ) => {
@@ -66,7 +79,7 @@ export function registerMessageHandlers(
         if (!targetRoomId || (!trimmedText && !location && !hasAttachments)) {
           throw new Error('roomId and message text or attachment required');
         }
-        if (trimmedText.length > MAX_MESSAGE_LENGTH) {
+        if (trimmedText.length > MAX_ENCRYPTED_MESSAGE_LENGTH) {
           throw new Error(`message must be ${MAX_MESSAGE_LENGTH} characters or fewer`);
         }
         const safeAttachments = sanitizeAttachments(attachments);
@@ -79,6 +92,10 @@ export function registerMessageHandlers(
         if (!room) throw new Error('room not found');
         const attachmentError = attachmentRoomError(room, safeAttachments);
         if (attachmentError) throw new Error(attachmentError);
+        const contentError =
+          messageLengthError(room, trimmedText) ||
+          sealedContentError(room, { caption, location, voiceWaveform, voiceDuration, forwardedFrom, extras });
+        if (contentError) throw new Error(contentError);
 
         const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id);
         if (isBanned) throw new Error('you are banned from this room');
@@ -194,6 +211,7 @@ export function registerMessageHandlers(
           forwardedCount: typeof forwardedCount === 'number' ? forwardedCount : 0,
           location: loc && loc.latitude != null ? loc : undefined,
           caption: typeof caption === 'string' ? caption.slice(0, 500) : '',
+          extras: extrasToStore(room, extras),
         });
 
         const payload = {
@@ -349,7 +367,7 @@ export function registerMessageHandlers(
         if (!roomId || !parentMessageId || typeof text !== 'string' || !text.trim()) {
           throw new Error('roomId, parentMessageId, and text required');
         }
-        if (text.trim().length > MAX_MESSAGE_LENGTH) {
+        if (text.trim().length > MAX_ENCRYPTED_MESSAGE_LENGTH) {
           throw new Error(`message must be ${MAX_MESSAGE_LENGTH} characters or fewer`);
         }
         if (!mongoose.Types.ObjectId.isValid(roomId) || !mongoose.Types.ObjectId.isValid(parentMessageId)) {
@@ -362,6 +380,8 @@ export function registerMessageHandlers(
         const room = await Room.findById(roomId);
         if (!room) throw new Error('room not found');
         if (!joined.has(roomId)) throw new Error('join the room before sending');
+        const threadLengthError = messageLengthError(room, text.trim());
+        if (threadLengthError) throw new Error(threadLengthError);
 
         const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id);
         if (isBanned) {
@@ -555,13 +575,15 @@ export function registerMessageHandlers(
       if (!roomId || !messageId || typeof text !== 'string' || !text.trim()) {
         throw new Error('roomId, messageId, and text required');
       }
-      if (text.trim().length > MAX_MESSAGE_LENGTH) {
+      if (text.trim().length > MAX_ENCRYPTED_MESSAGE_LENGTH) {
         throw new Error(`message must be ${MAX_MESSAGE_LENGTH} characters or fewer`);
       }
       if (!joined.has(roomId)) throw new Error('join the room first');
 
       const room = await Room.findById(roomId);
       if (!room) throw new Error('room not found');
+      const editLengthError = messageLengthError(room, text.trim());
+      if (editLengthError) throw new Error(editLengthError);
       const member = room.members.find((m) => m.user.toString() === socket.user.id);
       if ((room.bannedUsers || []).some((b) => b.user.toString() === socket.user.id) || !member) {
         joined.delete(roomId);

@@ -197,3 +197,36 @@ describe('mentions and search in encrypted rooms', () => {
     expect(res.body).toEqual({ messages: [], encrypted: true });
   });
 });
+
+describe('sealed extras over the REST send path', () => {
+  test('an encrypted room stores extras, refuses readable captions and locations, and allows long ciphertext', async () => {
+    const sender = await User.create({ username: `ex_s_${Date.now()}`, email: `exs${Date.now()}@test.com` });
+    const priv = await Room.create({
+      name: `ex-priv-${Date.now()}`,
+      createdBy: sender._id,
+      type: 'private',
+      members: [{ user: sender._id, role: 'owner' }],
+    });
+    const pub = await Room.create({
+      name: `ex-pub-${Date.now()}`,
+      createdBy: sender._id,
+      type: 'public',
+      members: [{ user: sender._id, role: 'owner' }],
+    });
+    const t = makeToken(sender);
+
+    const ok = await post(`/api/rooms/${priv._id}/messages`, t, { text: 'Y2lwaGVy'.repeat(900), extras: 'c2VhbGVk' });
+    expect(ok.status).toBe(201);
+    expect(ok.body.message.extras).toBe('c2VhbGVk');
+    expect((await Message.findById(ok.body.message.id))!.extras).toBe('c2VhbGVk');
+
+    expect((await post(`/api/rooms/${priv._id}/messages`, t, { text: 'Y2lw', caption: 'beach' })).status).toBe(400);
+    expect((await post(`/api/rooms/${priv._id}/messages`, t, { text: 'Y2lw', location: { latitude: 1, longitude: 2 } })).status).toBe(400);
+
+    expect((await post(`/api/rooms/${pub._id}/messages`, t, { text: 'hi', extras: 'c2VhbGVk' })).status).toBe(400);
+    expect((await post(`/api/rooms/${pub._id}/messages`, t, { text: 'a'.repeat(4001) })).status).toBe(400);
+    const plain = await post(`/api/rooms/${pub._id}/messages`, t, { text: 'hi', caption: 'visible' });
+    expect(plain.status).toBe(201);
+    expect(plain.body.message.extras).toBe('');
+  });
+});

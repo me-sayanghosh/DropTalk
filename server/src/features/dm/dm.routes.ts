@@ -9,10 +9,14 @@ import { cacheService } from '../../shared/cache/cache.service';
 import { createNotification } from '../notifications/notifications.service';
 import { generateKeyId, getErrorMessage } from '../../shared/utils/helpers';
 import {
+  MAX_ENCRYPTED_MESSAGE_LENGTH,
   MAX_MESSAGE_LENGTH,
   attachmentRoomError,
+  extrasToStore,
+  messageLengthError,
   previewForRoom,
   sanitizeAttachments,
+  sealedContentError,
 } from '../messages/messageRules';
 import { MAX_KEY_ENVELOPE_LENGTH } from '../keys/keyRotation';
 
@@ -105,7 +109,7 @@ router.post('/send', async (req, res) => {
     if (!toUserId || (!trimmedText && (!attachments || attachments.length === 0))) {
       return res.status(400).json({ error: 'toUserId and message text or attachment required' });
     }
-    if (trimmedText.length > MAX_MESSAGE_LENGTH) {
+    if (trimmedText.length > MAX_ENCRYPTED_MESSAGE_LENGTH) {
       return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
     const safeAttachments = sanitizeAttachments(attachments);
@@ -177,6 +181,8 @@ router.post('/send', async (req, res) => {
     }
     const dmAttachmentError = attachmentRoomError(room, safeAttachments);
     if (dmAttachmentError) return res.status(400).json({ error: dmAttachmentError });
+    const dmLengthError = messageLengthError(room, trimmedText);
+    if (dmLengthError) return res.status(400).json({ error: dmLengthError });
 
     const existingCount = await Message.countDocuments({ room: room._id });
     if (room.dmStatus === 'pending') {
@@ -455,13 +461,14 @@ router.post('/:roomId/messages', async (req, res) => {
       forwardedCount = 0,
       location = null,
       caption = '',
+      extras,
     } = req.body || {};
     const trimmedText = typeof text === 'string' ? text.trim() : '';
 
     if (!roomId || (!trimmedText && !location && (!attachments || attachments.length === 0))) {
       return res.status(400).json({ error: 'message text or attachment required' });
     }
-    if (trimmedText.length > MAX_MESSAGE_LENGTH) {
+    if (trimmedText.length > MAX_ENCRYPTED_MESSAGE_LENGTH) {
       return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
     const safeAttachments = sanitizeAttachments(attachments);
@@ -477,6 +484,10 @@ router.post('/:roomId/messages', async (req, res) => {
     if (!room) return res.status(404).json({ error: 'DM not found' });
     const attachmentError = attachmentRoomError(room, safeAttachments);
     if (attachmentError) return res.status(400).json({ error: attachmentError });
+    const contentError =
+      messageLengthError(room, trimmedText) ||
+      sealedContentError(room, { caption, location, voiceWaveform, voiceDuration, extras });
+    if (contentError) return res.status(400).json({ error: contentError });
 
     const partnerMember = (room.members || []).find((m) => m.user.toString() !== userId);
     if (partnerMember && (await checkDMBlockStatus(userId, partnerMember.user.toString(), res))) {
@@ -537,6 +548,7 @@ router.post('/:roomId/messages', async (req, res) => {
       forwardedCount: typeof forwardedCount === 'number' ? forwardedCount : 0,
       location: location && location.latitude != null ? location : undefined,
       caption: typeof caption === 'string' ? caption.slice(0, 500) : '',
+      extras: extrasToStore(room, extras),
     });
 
     room.updatedAt = new Date();

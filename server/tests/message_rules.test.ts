@@ -10,7 +10,17 @@ import { User } from '../src/features/auth/user.model';
 import { Room } from '../src/features/rooms/room.model';
 import messagesRoutes from '../src/features/messages/messages.routes';
 import threadRoutes from '../src/features/messages/threads.routes';
-import { consumeSlowMode, clearSlowModeState, sanitizeAttachments } from '../src/features/messages/messageRules';
+import {
+  MAX_ENCRYPTED_MESSAGE_LENGTH,
+  MAX_EXTRAS_LENGTH,
+  MAX_MESSAGE_LENGTH,
+  consumeSlowMode,
+  clearSlowModeState,
+  extrasToStore,
+  messageLengthError,
+  sanitizeAttachments,
+  sealedContentError,
+} from '../src/features/messages/messageRules';
 import { JWT_SECRET } from '../src/shared/utils/constants';
 
 let server: http.Server;
@@ -184,5 +194,44 @@ describe('encrypted attachments', () => {
     expect(ok.body.message.attachments[0]).toMatchObject({ encrypted: true, meta: 'ZW5j', filename: 'encrypted' });
 
     expect((await post(pub._id, [plain])).status).toBe(201);
+  });
+});
+
+describe('sealed content in encrypted rooms', () => {
+  const privateRoom = { type: 'private' };
+  const dmRoom = { type: 'private', isDM: true, dmEncrypted: true };
+  const legacyDm = { type: 'private', isDM: true, dmEncrypted: false };
+  const publicRoom = { type: 'public' };
+
+  test('captions, locations and voice details must be encrypted where the server cannot read them', () => {
+    expect(sealedContentError(privateRoom, { caption: 'beach trip' })).toMatch(/encrypted/);
+    expect(sealedContentError(privateRoom, { location: { latitude: 1, longitude: 2 } })).toMatch(/encrypted/);
+    expect(sealedContentError(privateRoom, { voiceWaveform: [1, 2, 3] })).toMatch(/encrypted/);
+    expect(sealedContentError(privateRoom, { voiceDuration: 12 })).toMatch(/encrypted/);
+    expect(sealedContentError(dmRoom, { caption: 'x' })).toMatch(/encrypted/);
+    expect(sealedContentError(privateRoom, { forwardedFrom: { senderUsername: 'a' } })).toMatch(/forwarding/);
+  });
+
+  test('empty readable fields plus an extras blob are fine', () => {
+    expect(
+      sealedContentError(privateRoom, { caption: '', location: null, voiceWaveform: [], voiceDuration: 0, extras: 'abc' }),
+    ).toBeNull();
+    expect(sealedContentError(privateRoom, { extras: 'x'.repeat(MAX_EXTRAS_LENGTH + 1) })).toBe('invalid extras');
+    expect(sealedContentError(privateRoom, { extras: { a: 1 } })).toBe('invalid extras');
+  });
+
+  test('plaintext rooms and legacy DMs keep readable fields and refuse extras', () => {
+    expect(sealedContentError(publicRoom, { caption: 'x', location: { latitude: 1 } })).toBeNull();
+    expect(sealedContentError(legacyDm, { caption: 'x' })).toBeNull();
+    expect(sealedContentError(publicRoom, { extras: 'abc' })).toMatch(/only allowed/);
+    expect(extrasToStore(publicRoom, 'abc')).toBe('');
+    expect(extrasToStore(privateRoom, 'abc')).toBe('abc');
+  });
+
+  test('ciphertext gets a larger cap than typed text', () => {
+    const long = 'a'.repeat(MAX_MESSAGE_LENGTH + 1);
+    expect(messageLengthError(publicRoom, long)).toMatch(/characters or fewer/);
+    expect(messageLengthError(privateRoom, long)).toBeNull();
+    expect(messageLengthError(privateRoom, 'a'.repeat(MAX_ENCRYPTED_MESSAGE_LENGTH + 1))).toBe('message is too long');
   });
 });

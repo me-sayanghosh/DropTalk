@@ -5,7 +5,7 @@ const messageSchema = new mongoose.Schema(
     room: { type: mongoose.Schema.Types.ObjectId, ref: 'Room', required: true, index: true },
     sender: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     clientMsgId: { type: String, default: null },
-    text: { type: String, default: '', maxlength: 4000 },
+    text: { type: String, default: '', maxlength: 32000 },
     attachments: [
       {
         url: { type: String, required: true },
@@ -62,6 +62,8 @@ const messageSchema = new mongoose.Schema(
       address: { type: String, default: '' },
     },
     caption: { type: String, default: '' },
+    // Encrypted caption/location/voice details for end-to-end encrypted rooms.
+    extras: { type: String, default: '', maxlength: 8192 },
   },
   { timestamps: true }
 );
@@ -132,6 +134,7 @@ messageSchema.methods.toClient = function () {
     forwardedCount: this.forwardedCount || 0,
     location: this.location?.latitude != null ? this.location : null,
     caption: this.caption || '',
+    extras: this.extras || '',
     createdAt: this.createdAt,
   };
 };

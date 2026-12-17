@@ -154,3 +154,55 @@ export function attachmentRoomError(
   }
   return null;
 }
+
+/**
+ * Text in an encrypted room is base64 ciphertext, padded to hide its length, so it is
+ * longer than what was typed. The real limit is enforced on the typed text by the client;
+ * the server only caps the ciphertext at something generous.
+ */
+export const MAX_ENCRYPTED_MESSAGE_LENGTH = 32000;
+export const MAX_EXTRAS_LENGTH = 8192;
+
+type RoomLike = { type?: string | null; isDM?: boolean | null; dmEncrypted?: boolean | null };
+
+/** Applies the normal length cap once the room is known (the early check uses the larger cap). */
+export function messageLengthError(room: RoomLike, text: string): string | null {
+  if (isEncryptedRoom(room)) return text.length > MAX_ENCRYPTED_MESSAGE_LENGTH ? 'message is too long' : null;
+  return text.length > MAX_MESSAGE_LENGTH ? `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` : null;
+}
+
+/**
+ * Captions, locations and voice waveforms describe what a message contains. In an
+ * encrypted room they must travel inside `extras` (encrypted by the sender) instead of
+ * as readable fields, and `extras` makes no sense anywhere else.
+ */
+export function sealedContentError(
+  room: RoomLike,
+  body: {
+    caption?: unknown;
+    location?: unknown;
+    voiceWaveform?: unknown;
+    voiceDuration?: unknown;
+    forwardedFrom?: unknown;
+    extras?: unknown;
+  },
+): string | null {
+  const hasExtras = body.extras !== undefined && body.extras !== null && body.extras !== '';
+  if (!isEncryptedRoom(room)) {
+    return hasExtras ? 'extras are only allowed in encrypted rooms' : null;
+  }
+  if (hasExtras && (typeof body.extras !== 'string' || body.extras.length > MAX_EXTRAS_LENGTH)) {
+    return 'invalid extras';
+  }
+  if (typeof body.caption === 'string' && body.caption.length > 0) return 'captions must be encrypted in this room';
+  if (body.location) return 'locations must be encrypted in this room';
+  if (Array.isArray(body.voiceWaveform) && body.voiceWaveform.length > 0) return 'voice details must be encrypted in this room';
+  if (typeof body.voiceDuration === 'number' && body.voiceDuration > 0) return 'voice details must be encrypted in this room';
+  if (body.forwardedFrom) return 'forwarding is not available in encrypted rooms';
+  return null;
+}
+
+/** The extras to store: only meaningful (and only kept) in encrypted rooms. */
+export function extrasToStore(room: RoomLike, extras: unknown): string {
+  return isEncryptedRoom(room) && typeof extras === 'string' ? extras : '';
+}

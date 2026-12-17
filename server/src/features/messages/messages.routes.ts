@@ -12,7 +12,18 @@ import { createNotification } from '../notifications/notifications.service';
 import { escapeRegex, getErrorMessage } from '../../shared/utils/helpers';
 import { mentionsForMessage } from './mentions';
 import { isEncryptedRoom } from '../rooms/encryption';
-import { MAX_EMOJI_LENGTH, MAX_MESSAGE_LENGTH, attachmentRoomError, consumeSlowMode, previewForRoom, sanitizeAttachments } from './messageRules';
+import {
+  MAX_EMOJI_LENGTH,
+  MAX_ENCRYPTED_MESSAGE_LENGTH,
+  MAX_MESSAGE_LENGTH,
+  attachmentRoomError,
+  consumeSlowMode,
+  extrasToStore,
+  messageLengthError,
+  previewForRoom,
+  sanitizeAttachments,
+  sealedContentError,
+} from './messageRules';
 
 const router = Router();
 
@@ -201,6 +212,7 @@ router.post('/:roomId/messages', async (req, res) => {
       location = null,
       caption = '',
       mentions: requestedMentions,
+      extras,
     } = req.body || {};
     const effectiveParent = parentMessage || req.body?.parentMessageId || null;
     const trimmedText = typeof text === 'string' ? text.trim() : '';
@@ -208,7 +220,7 @@ router.post('/:roomId/messages', async (req, res) => {
     if (!roomId || (!trimmedText && !location && (!attachments || attachments.length === 0))) {
       return res.status(400).json({ error: 'message text or attachment required' });
     }
-    if (trimmedText.length > MAX_MESSAGE_LENGTH) {
+    if (trimmedText.length > MAX_ENCRYPTED_MESSAGE_LENGTH) {
       return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
     const safeAttachments = sanitizeAttachments(attachments);
@@ -223,6 +235,10 @@ router.post('/:roomId/messages', async (req, res) => {
     if (!room) return res.status(404).json({ error: 'room not found' });
     const attachmentError = attachmentRoomError(room, safeAttachments);
     if (attachmentError) return res.status(400).json({ error: attachmentError });
+    const contentError =
+      messageLengthError(room, trimmedText) ||
+      sealedContentError(room, { caption, location, voiceWaveform, voiceDuration, forwardedFrom, extras });
+    if (contentError) return res.status(400).json({ error: contentError });
 
     const isBanned = (room.bannedUsers || []).some((b) => b.user.toString() === req.user.id);
     if (isBanned) return res.status(403).json({ error: 'you are banned from this room' });
@@ -356,6 +372,7 @@ router.post('/:roomId/messages', async (req, res) => {
       forwardedCount: typeof forwardedCount === 'number' ? forwardedCount : 0,
       location: location && location.latitude != null ? location : undefined,
       caption: typeof caption === 'string' ? caption.slice(0, 500) : '',
+      extras: extrasToStore(room, extras),
     });
 
     const payload = {
@@ -453,12 +470,14 @@ async function handleMessageEdit(req: Request, res: Response) {
     if (!trimmed) {
       return res.status(400).json({ error: 'Message text required' });
     }
-    if (trimmed.length > MAX_MESSAGE_LENGTH) {
+    if (trimmed.length > MAX_ENCRYPTED_MESSAGE_LENGTH) {
       return res.status(400).json({ error: `message must be ${MAX_MESSAGE_LENGTH} characters or fewer` });
     }
 
     const room = await verifyRoomAccess(roomId, req.user.id, res, true);
     if (!room) return;
+    const editLengthError = messageLengthError(room, trimmed);
+    if (editLengthError) return res.status(400).json({ error: editLengthError });
     if ((room.bannedUsers || []).some((b) => b.user.toString() === req.user.id)) {
       return res.status(403).json({ error: 'you are banned from this room' });
     }
@@ -848,6 +867,7 @@ export async function backfillMessages(
           // Without these, backfilled media/voice/location messages rendered as empty bubbles.
           attachments: m.attachments || [],
           caption: m.caption || '',
+          extras: m.extras || '',
           edited: !!m.edited,
           editedAt: m.editedAt || null,
           isVoiceNote: !!m.isVoiceNote,
