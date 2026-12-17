@@ -12,6 +12,8 @@ import { getErrorMessage } from '../../shared/utils/helpers';
 
 const router = Router();
 
+const MAX_GROUP_ICON_LENGTH = 3_500_000;
+
 // Public pre-auth invite preview for landing pages (/invite/[code], /join/[code])
 router.get('/invite/:inviteCode', async (req, res) => {
   try {
@@ -149,7 +151,8 @@ router.get('/', async (req, res) => {
 router.post('/', async (req, res) => {
   try {
     const { name, type, inactivityMinutes } = req.body || {};
-    if (!name || !name.trim()) return res.status(400).json({ error: 'name required' });
+    if (typeof name !== 'string' || !name.trim()) return res.status(400).json({ error: 'name required' });
+    if (name.trim().length > 100) return res.status(400).json({ error: 'name must be 100 characters or fewer' });
 
     const roomType = ROOM_TYPES.includes(type) ? type : 'public';
     const existing = await Room.findOne({ name: name.trim() });
@@ -443,8 +446,10 @@ router.delete('/:roomId', async (req, res) => {
     const room = await Room.findById(req.params.roomId);
     if (!room) return res.status(404).json({ error: 'room not found' });
 
+    // Only a *current* owner may delete. Being the original creator is not enough:
+    // a creator who transferred ownership or left must not retain delete rights.
     const member = findMember(room, req.user.id);
-    const isOwner = member?.role === 'owner' || room.createdBy?.toString() === req.user.id;
+    const isOwner = member?.role === 'owner';
     if (!isOwner) {
       return res.status(403).json({ error: 'only the room owner can delete this channel' });
     }
@@ -495,13 +500,36 @@ router.put('/:roomId/disappearing-timer', async (req, res) => {
 router.post('/create-group', async (req, res) => {
   try {
     const { name, participantIds = [], groupIcon = '', groupDescription = '' } = req.body || {};
-    if (!name || !name.trim()) {
+    if (typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'Group name is required' });
     }
+    if (name.trim().length > 100) {
+      return res.status(400).json({ error: 'name must be 100 characters or fewer' });
+    }
+    if (typeof groupIcon !== 'string' || groupIcon.length > MAX_GROUP_ICON_LENGTH) {
+      return res.status(400).json({ error: 'groupIcon must be an image string under 2.5 MB' });
+    }
 
-    const validParticipants = Array.isArray(participantIds)
+    const requestedParticipants = Array.isArray(participantIds)
       ? participantIds.filter((id): id is string => typeof id === 'string' && mongoose.Types.ObjectId.isValid(id))
       : [];
+
+    // Only add real users, and never anyone who has blocked the creator (or whom
+    // the creator has blocked): adding them would bypass their block list.
+    const [existingUsers, creator] = await Promise.all([
+      requestedParticipants.length
+        ? User.find({ _id: { $in: requestedParticipants } }).select('_id privacySettings.blockedUsers').lean()
+        : Promise.resolve([]),
+      User.findById(req.user.id).select('privacySettings.blockedUsers').lean(),
+    ]);
+    const creatorBlocked = new Set((creator?.privacySettings?.blockedUsers || []).map((id) => id.toString()));
+    const validParticipants = existingUsers
+      .filter((u) => {
+        const uid = u._id.toString();
+        const blockedCreator = (u.privacySettings?.blockedUsers || []).some((id) => id.toString() === req.user.id);
+        return !blockedCreator && !creatorBlocked.has(uid);
+      })
+      .map((u) => u._id.toString());
     const uniqueMembers = Array.from(new Set([req.user.id, ...validParticipants]));
 
     const existing = await Room.findOne({ name: name.trim() });
@@ -548,7 +576,12 @@ router.put('/:roomId/group-info', async (req, res) => {
       if (duplicate) return res.status(409).json({ error: 'group name already taken' });
       room.name = name.trim();
     }
-    if (groupIcon !== undefined) room.groupIcon = groupIcon;
+    if (groupIcon !== undefined) {
+      if (typeof groupIcon !== 'string' || groupIcon.length > MAX_GROUP_ICON_LENGTH) {
+        return res.status(400).json({ error: 'groupIcon must be an image string under 2.5 MB' });
+      }
+      room.groupIcon = groupIcon;
+    }
     if (groupDescription !== undefined) room.groupDescription = String(groupDescription).slice(0, 500);
 
     await room.save();

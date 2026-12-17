@@ -130,12 +130,22 @@ router.post('/:roomId/members/:userId/role', requireRole('owner'), async (req, r
     if (userId === req.user.id) {
       return res.status(400).json({ error: 'cannot change your own role' });
     }
-    if (!['moderator', 'member'].includes(role)) {
-      return res.status(400).json({ error: 'role must be moderator or member' });
+    if (!['owner', 'moderator', 'member'].includes(role)) {
+      return res.status(400).json({ error: 'role must be owner, moderator or member' });
     }
 
     const target = room.members.find((m: RoomMemberRef) => m.user.toString() === userId);
     if (!target) return res.status(404).json({ error: 'user not a member' });
+
+    if (role === 'owner') {
+      // Ownership transfer: without this a multi-member room's only owner could
+      // neither leave (leave requires another owner) nor hand the room over.
+      if (room.isDM) return res.status(400).json({ error: 'cannot transfer ownership of a direct message' });
+      target.role = 'owner';
+      req.roomMember.role = 'moderator';
+      await room.save();
+      return res.json({ ok: true, userId, role, previousOwnerRole: 'moderator' });
+    }
 
     target.role = role;
     await room.save();
